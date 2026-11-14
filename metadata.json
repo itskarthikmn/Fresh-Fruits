@@ -1,0 +1,6 @@
+{
+  "name": "FreshBasket – Farm-Fresh Fruit E-Commerce",
+  "description": "Freshness Delivered to Your Doorstep. Shop handpicked seasonal fruits with real-time inventory, order tracking, and Razorpay Test Mode checkout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
