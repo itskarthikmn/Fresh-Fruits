@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  CheckCircle2,
   Lock,
   ShieldCheck,
   ShoppingBag,
@@ -17,6 +18,21 @@ declare global {
   interface Window {
     Razorpay?: any;
   }
+}
+
+const CHECKOUT_DRAFT_KEY = 'freshbasket_checkout_draft_v1';
+
+interface CheckoutDraft {
+  uid: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  address: string;
+  city: string;
+  stateName: string;
+  pinCode: string;
+  instructions: string;
+  pendingOrderId?: string;
 }
 
 async function loadRazorpayCheckoutScript(): Promise<boolean> {
@@ -39,6 +55,7 @@ export const CheckoutPage: React.FC = () => {
     couponCode,
     clearCart,
     refreshCatalogue,
+    saveProfile,
     showToast,
   } = useStore();
   const navigate = useNavigate();
@@ -53,12 +70,39 @@ export const CheckoutPage: React.FC = () => {
   const [stateName, setStateName] = useState('');
   const [pinCode, setPinCode] = useState('');
   const [instructions, setInstructions] = useState('');
+  const [saveToProfile, setSaveToProfile] = useState(true);
+  const [prefilledFromAccount, setPrefilledFromAccount] = useState(false);
 
   const [processing, setProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeOrderSession, setActiveOrderSession] = useState<CreateOrderResponse | null>(null);
   const [sandboxModalOpen, setSandboxModalOpen] = useState(false);
+  const submitLockRef = useRef(false);
 
+  // Restore session draft on page refresh during checkout
+  useEffect(() => {
+    if (!firebaseUser) return;
+    try {
+      const raw = sessionStorage.getItem(CHECKOUT_DRAFT_KEY);
+      if (raw) {
+        const draft = JSON.parse(raw) as CheckoutDraft;
+        if (draft && draft.uid === firebaseUser.uid) {
+          if (draft.fullName) setFullName((p) => p || draft.fullName);
+          if (draft.email) setEmail((p) => p || draft.email);
+          if (draft.phone) setPhone((p) => p || draft.phone);
+          if (draft.address) setAddress((p) => p || draft.address);
+          if (draft.city) setCity((p) => p || draft.city);
+          if (draft.stateName) setStateName((p) => p || draft.stateName);
+          if (draft.pinCode) setPinCode((p) => p || draft.pinCode);
+          if (draft.instructions) setInstructions((p) => p || draft.instructions);
+        }
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+  }, [firebaseUser]);
+
+  // Prefill from saved Firestore userProfile whenever available
   useEffect(() => {
     if (userProfile) {
       setFullName((prev) => prev || userProfile.name || '');
@@ -68,11 +112,55 @@ export const CheckoutPage: React.FC = () => {
       setCity((prev) => prev || userProfile.city || '');
       setStateName((prev) => prev || userProfile.state || '');
       setPinCode((prev) => prev || userProfile.pinCode || '');
+
+      if (
+        userProfile.phone &&
+        userProfile.address &&
+        userProfile.city &&
+        userProfile.state &&
+        userProfile.pinCode
+      ) {
+        setPrefilledFromAccount(true);
+      }
     } else if (firebaseUser) {
       setFullName((prev) => prev || firebaseUser.displayName || '');
       setEmail((prev) => prev || firebaseUser.email || '');
     }
   }, [userProfile, firebaseUser]);
+
+  // Save draft to sessionStorage so refreshing during checkout preserves state
+  useEffect(() => {
+    if (!firebaseUser) return;
+    try {
+      const draft: CheckoutDraft = {
+        uid: firebaseUser.uid,
+        fullName,
+        email,
+        phone,
+        address,
+        city,
+        stateName,
+        pinCode,
+        instructions,
+        pendingOrderId: activeOrderSession?.order.orderId || retryOrderId,
+      };
+      sessionStorage.setItem(CHECKOUT_DRAFT_KEY, JSON.stringify(draft));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [
+    firebaseUser,
+    fullName,
+    email,
+    phone,
+    address,
+    city,
+    stateName,
+    pinCode,
+    instructions,
+    activeOrderSession,
+    retryOrderId,
+  ]);
 
   if (!firebaseUser) {
     return (
@@ -131,6 +219,40 @@ export const CheckoutPage: React.FC = () => {
     setStateName('Karnataka');
     setPinCode('560038');
     setInstructions('Leave basket with security guard if unanswered.');
+    setErrorMessage(null);
+  };
+
+  const validateCustomerInput = (): string | null => {
+    const cleanName = fullName.trim();
+    const cleanEmail = email.trim();
+    const cleanPhone = phone.trim().replace(/[\s\-+]/g, '').replace(/^91/, '');
+    const cleanAddr = address.trim();
+    const cleanCity = city.trim();
+    const cleanState = stateName.trim();
+    const cleanPin = pinCode.trim();
+
+    if (cleanName.length < 2) {
+      return 'Please enter the recipient’s full name (at least 2 characters).';
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return 'Please enter a valid email address for your order receipt.';
+    }
+    if (!/^[6-9]\d{9}$/.test(cleanPhone) && !/^\d{10}$/.test(cleanPhone)) {
+      return 'Please enter a valid 10-digit mobile number (e.g., 9876543210).';
+    }
+    if (cleanAddr.length < 5) {
+      return 'Please enter a complete street/house delivery address.';
+    }
+    if (cleanCity.length < 2) {
+      return 'Please enter a valid delivery city.';
+    }
+    if (cleanState.length < 2) {
+      return 'Please enter a valid delivery state.';
+    }
+    if (!/^\d{6}$/.test(cleanPin)) {
+      return 'Please enter a valid 6-digit postal PIN code (e.g., 560038).';
+    }
+    return null;
   };
 
   const handleVerifyAndRedirect = async (
@@ -147,6 +269,11 @@ export const CheckoutPage: React.FC = () => {
         razorpay_payment_id,
         razorpay_signature,
       });
+      try {
+        sessionStorage.removeItem(CHECKOUT_DRAFT_KEY);
+      } catch {
+        // Ignore
+      }
       clearCart();
       await refreshCatalogue();
       navigate(`/payment/result?orderId=${encodeURIComponent(localOrderId)}`);
@@ -159,16 +286,51 @@ export const CheckoutPage: React.FC = () => {
       );
     } finally {
       setProcessing(false);
+      submitLockRef.current = false;
     }
   };
 
   const handleCheckoutSubmit = async (e: React.FormEvent, forceSandboxModal = false) => {
     e.preventDefault();
-    if (processing) return;
+    if (processing || submitLockRef.current) return;
+
+    const validationError = validateCustomerInput();
+    if (validationError) {
+      setErrorMessage(validationError);
+      return;
+    }
+
     setErrorMessage(null);
     setProcessing(true);
+    submitLockRef.current = true;
+
+    const normalizedPhone = phone.trim().replace(/[\s\-+]/g, '').replace(/^91/, '').slice(-10);
 
     try {
+      // Save updated customer contact & delivery address to Firestore users/{uid} so it is prefilled next time
+      if (saveToProfile) {
+        saveProfile(
+          {
+            name: fullName.trim(),
+            phone: normalizedPhone,
+            address: address.trim(),
+            city: city.trim(),
+            state: stateName.trim(),
+            pinCode: pinCode.trim(),
+          },
+          true
+        ).catch(() => {
+          // Non-blocking background profile save
+        });
+      }
+
+      const existingPendingOrderId = activeOrderSession?.order.orderId || retryOrderId;
+      const cartSignature = cartSummary.detailedItems
+        .map((l) => `${l.product.id}:${l.quantity}`)
+        .sort()
+        .join('|');
+      const idempotencyKey = `${firebaseUser.uid}:${cartSignature}:${cartSummary.totalAmount}`;
+
       const orderResp = await orderService.createCheckoutOrder({
         items: cartSummary.detailedItems.map((l) => ({
           productId: l.product.id,
@@ -178,7 +340,7 @@ export const CheckoutPage: React.FC = () => {
         customerDetails: {
           fullName: fullName.trim(),
           email: email.trim(),
-          phone: phone.trim(),
+          phone: normalizedPhone,
         },
         deliveryAddress: {
           address: address.trim(),
@@ -189,7 +351,8 @@ export const CheckoutPage: React.FC = () => {
         },
         couponCode,
         clientExpectedSubtotal: cartSummary.subtotal,
-        existingOrderId: retryOrderId,
+        existingOrderId: existingPendingOrderId,
+        idempotencyKey,
       });
 
       setActiveOrderSession(orderResp);
@@ -216,9 +379,9 @@ export const CheckoutPage: React.FC = () => {
             description: `Fresh Fruit Order ${orderResp.order.orderId}`,
             order_id: orderResp.razorpayOrder.id,
             prefill: {
-              name: fullName,
-              email,
-              contact: phone,
+              name: fullName.trim(),
+              email: email.trim(),
+              contact: normalizedPhone,
             },
             theme: {
               color: '#1B4332',
@@ -238,6 +401,7 @@ export const CheckoutPage: React.FC = () => {
             modal: {
               ondismiss: () => {
                 setProcessing(false);
+                submitLockRef.current = false;
                 navigate(
                   `/payment/result?orderId=${encodeURIComponent(
                     orderResp.order.orderId
@@ -247,17 +411,32 @@ export const CheckoutPage: React.FC = () => {
             },
           };
           const rzp = new window.Razorpay(options);
+          rzp.on('payment.failed', (failureResp: any) => {
+            setProcessing(false);
+            submitLockRef.current = false;
+            const reason =
+              failureResp?.error?.description ||
+              failureResp?.error?.reason ||
+              'Payment declined by bank during Razorpay checkout.';
+            navigate(
+              `/payment/result?orderId=${encodeURIComponent(
+                orderResp.order.orderId
+              )}&error=${encodeURIComponent(reason)}`
+            );
+          });
           rzp.open();
           return;
         }
       }
 
       setSandboxModalOpen(true);
+      setProcessing(false);
+      submitLockRef.current = false;
     } catch (err: any) {
       setErrorMessage(err.message || 'Unable to initialize checkout order');
       await refreshCatalogue();
-    } finally {
       setProcessing(false);
+      submitLockRef.current = false;
     }
   };
 
@@ -309,6 +488,11 @@ export const CheckoutPage: React.FC = () => {
           razorpayPaymentId: authResult.razorpay_payment_id,
         });
         setSandboxModalOpen(false);
+        try {
+          sessionStorage.removeItem(CHECKOUT_DRAFT_KEY);
+        } catch {
+          // Ignore
+        }
         clearCart();
         await refreshCatalogue();
         navigate(
@@ -371,14 +555,25 @@ export const CheckoutPage: React.FC = () => {
         </div>
       )}
 
-      <form onSubmit={(e) => handleCheckoutSubmit(e, false)} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+      <form
+        onSubmit={(e) => handleCheckoutSubmit(e, false)}
+        className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
+      >
         {/* Customer & Delivery Details */}
         <div className="lg:col-span-7 bg-white rounded-3xl border border-stone-200/90 p-6 sm:p-8 space-y-6">
-          <div className="flex items-center gap-2.5 pb-4 border-b border-stone-200">
-            <Truck className="w-5 h-5 text-[#1B4332]" />
-            <h2 className="font-display text-lg font-bold text-[#14281D]">
-              Delivery Contact & Address
-            </h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-stone-200">
+            <div className="flex items-center gap-2.5">
+              <Truck className="w-5 h-5 text-[#1B4332]" />
+              <h2 className="font-display text-lg font-bold text-[#14281D]">
+                Delivery Contact & Address
+              </h2>
+            </div>
+            {prefilledFromAccount && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#1B4332] bg-[#D8F3DC]/60 px-2.5 py-1 rounded-lg">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Saved address prefilled from your account</span>
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -489,6 +684,20 @@ export const CheckoutPage: React.FC = () => {
                 className="w-full px-3.5 py-2.5 text-sm border border-stone-300 rounded-xl focus:outline-none focus:border-[#1B4332]"
               />
             </div>
+
+            <div className="sm:col-span-2 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-stone-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={saveToProfile}
+                  onChange={(e) => setSaveToProfile(e.target.checked)}
+                  className="rounded border-stone-300 text-[#1B4332] focus:ring-[#1B4332]"
+                />
+                <span>
+                  Save this contact & delivery address to my account for future orders
+                </span>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -584,6 +793,8 @@ export const CheckoutPage: React.FC = () => {
           }
           onDismiss={() => {
             setSandboxModalOpen(false);
+            setProcessing(false);
+            submitLockRef.current = false;
             navigate(
               `/payment/result?orderId=${encodeURIComponent(
                 activeOrderSession.order.orderId

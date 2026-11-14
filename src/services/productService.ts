@@ -1,6 +1,13 @@
 import { collection, doc, getDocs, setDoc } from 'firebase/firestore';
 import { SEED_CATEGORIES, SEED_PRODUCTS } from '../data/seedProducts';
-import { auth, db, getAuthHeaders, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  auth,
+  db,
+  getAuthHeaders,
+  handleFirestoreError,
+  OperationType,
+  safeFetchJson,
+} from '../lib/firebase';
 import { CategoryItem, FruitCategoryName, Product } from '../types';
 
 export type SortOption = 'featured' | 'price-asc' | 'price-desc' | 'name-asc' | 'stock-desc';
@@ -25,22 +32,30 @@ export const productService = {
       }
     }
 
-    const response = await fetch('/api/products');
-    if (!response.ok) {
-      return { products: SEED_PRODUCTS, categories: SEED_CATEGORIES };
+    try {
+      const { ok, data } = await safeFetchJson<any>('/api/products');
+      if (ok && data) {
+        return {
+          products: data.products || SEED_PRODUCTS,
+          categories: data.categories || SEED_CATEGORIES,
+        };
+      }
+    } catch {
+      // Fallback to seeded catalogue if backend is unreachable
     }
-    const data = await response.json();
-    return {
-      products: data.products || SEED_PRODUCTS,
-      categories: data.categories || SEED_CATEGORIES,
-    };
+    return { products: SEED_PRODUCTS, categories: SEED_CATEGORIES };
   },
 
   async fetchProductById(id: string): Promise<Product | null> {
-    const response = await fetch(`/api/products/${encodeURIComponent(id)}`);
-    if (!response.ok) return null;
-    const data = await response.json();
-    return data.product || null;
+    try {
+      const { ok, data } = await safeFetchJson<any>(
+        `/api/products/${encodeURIComponent(id)}`
+      );
+      if (ok && data?.product) return data.product;
+    } catch {
+      // Fallback
+    }
+    return SEED_PRODUCTS.find((p) => p.id === id) || null;
   },
 
   filterAndSortProducts(
@@ -103,55 +118,44 @@ export const productService = {
 
   async createProduct(payload: Partial<Product>): Promise<Product> {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/admin/products', {
+    const { ok, data } = await safeFetchJson<any>('/api/admin/products', {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to create product');
-    }
-    try {
-      await setDoc(doc(db, 'products', data.product.id), data.product);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-        handleFirestoreError(err, OperationType.CREATE, `products/${data.product.id}`);
-      }
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to create product');
     }
     return data.product;
   },
 
   async updateProduct(id: string, payload: Partial<Product>): Promise<Product> {
     const headers = await getAuthHeaders();
-    const res = await fetch(`/api/admin/products/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to update product');
-    }
-    try {
-      await setDoc(doc(db, 'products', data.product.id), data.product);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-        handleFirestoreError(err, OperationType.UPDATE, `products/${data.product.id}`);
+    const { ok, data } = await safeFetchJson<any>(
+      `/api/admin/products/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(payload),
       }
+    );
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to update product');
     }
     return data.product;
   },
 
   async deleteProduct(id: string): Promise<void> {
     const headers = await getAuthHeaders();
-    const res = await fetch(`/api/admin/products/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers,
-    });
-    if (!res.ok) {
-      const data = await res.json();
-      throw new Error(data.error || 'Failed to delete product');
+    const { ok, data } = await safeFetchJson<any>(
+      `/api/admin/products/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers,
+      }
+    );
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to delete product');
     }
   },
 

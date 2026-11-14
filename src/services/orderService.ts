@@ -1,5 +1,12 @@
-import { collection, doc, getDoc, getDocs, query, setDoc, where } from 'firebase/firestore';
-import { auth, db, getAuthHeaders, handleFirestoreError, OperationType } from '../lib/firebase';
+import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  getAuthHeaders,
+  handleFirestoreError,
+  OperationType,
+  safeFetchJson,
+} from '../lib/firebase';
 import {
   CreateOrderResponse,
   Order,
@@ -13,16 +20,6 @@ import {
   WebhookEventRecord,
 } from '../types';
 
-function stripUndefined<T extends Record<string, any>>(obj: T): T {
-  const clean: Record<string, any> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) {
-      clean[k] = v;
-    }
-  }
-  return clean as T;
-}
-
 export const orderService = {
   async createCheckoutOrder(payload: {
     items: Array<{ productId: string; quantity: number; clientUnitPrice?: number }>;
@@ -32,23 +29,24 @@ export const orderService = {
     clientExpectedSubtotal?: number;
     abortOnPriceChange?: boolean;
     existingOrderId?: string;
+    idempotencyKey?: string;
   }): Promise<CreateOrderResponse> {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/payments/create-order', {
+    const { ok, status, data } = await safeFetchJson<any>('/api/payments/create-order', {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      const error: any = new Error(data.error || 'Failed to create order');
-      error.code = data.code;
-      error.updatedPricing = data.updatedPricing;
+
+    if (!ok) {
+      const error: any = new Error(data?.error || `Failed to create checkout order (HTTP ${status})`);
+      error.status = status;
+      error.code = data?.code;
+      error.updatedPricing = data?.updatedPricing;
       throw error;
     }
 
-    const response = data as CreateOrderResponse;
-    return response;
+    return data as CreateOrderResponse;
   },
 
   async verifyRazorpayPayment(payload: {
@@ -63,15 +61,16 @@ export const orderService = {
     message: string;
   }> {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/payments/verify', {
+    const { ok, status, data } = await safeFetchJson<any>('/api/payments/verify', {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      const error: any = new Error(data.error || 'Payment verification failed');
-      error.code = data.code;
+
+    if (!ok) {
+      const error: any = new Error(data?.error || `Payment verification failed (HTTP ${status})`);
+      error.status = status;
+      error.code = data?.code;
       throw error;
     }
 
@@ -91,14 +90,14 @@ export const orderService = {
     message?: string;
   }> {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/payments/sandbox-authorize', {
+    const { ok, status, data } = await safeFetchJson<any>('/api/payments/sandbox-authorize', {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Sandbox test authorization failed');
+
+    if (!ok) {
+      throw new Error(data?.error || `Sandbox test authorization failed (HTTP ${status})`);
     }
     return data;
   },
@@ -123,10 +122,9 @@ export const orderService = {
     }
 
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/orders', { headers });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to load orders');
+    const { ok, data } = await safeFetchJson<any>('/api/orders', { headers });
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to load orders');
     }
     return data.orders || [];
   },
@@ -136,10 +134,17 @@ export const orderService = {
     payment?: PaymentRecord;
     refunds: RefundRecord[];
   }> {
-    const headers = await getAuthHeaders();
-    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, { headers });
-    if (res.ok) {
-      return await res.json();
+    try {
+      const headers = await getAuthHeaders();
+      const { ok, data } = await safeFetchJson<any>(
+        `/api/orders/${encodeURIComponent(orderId)}`,
+        { headers }
+      );
+      if (ok && data?.order) {
+        return data;
+      }
+    } catch {
+      // Fallback to direct Firestore read if backend endpoint is unreachable
     }
 
     if (auth.currentUser) {
@@ -172,13 +177,20 @@ export const orderService = {
     payment?: PaymentRecord;
     refunds: RefundRecord[];
   }> {
-    const headers = await getAuthHeaders();
-    const res = await fetch(`/api/payments/status/${encodeURIComponent(orderId)}`, { headers });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to refresh payment status');
+    try {
+      const headers = await getAuthHeaders();
+      const { ok, data } = await safeFetchJson<any>(
+        `/api/payments/status/${encodeURIComponent(orderId)}`,
+        { headers }
+      );
+      if (ok && data?.order) {
+        return data;
+      }
+    } catch {
+      // Fallback to direct Firestore read
     }
-    return data;
+
+    return this.fetchOrderDetails(orderId);
   },
 
   async fetchAdminOverview(): Promise<{
@@ -199,24 +211,25 @@ export const orderService = {
     customers: UserProfile[];
   }> {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/admin/overview', { headers });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to load admin overview');
+    const { ok, data } = await safeFetchJson<any>('/api/admin/overview', { headers });
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to load admin overview');
     }
     return data;
   },
 
   async updateOrderStatus(orderId: string, orderStatus: OrderStatus): Promise<Order> {
     const headers = await getAuthHeaders();
-    const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/status`, {
-      method: 'PATCH',
-      headers,
-      body: JSON.stringify({ orderStatus }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to update order status');
+    const { ok, data } = await safeFetchJson<any>(
+      `/api/admin/orders/${encodeURIComponent(orderId)}/status`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ orderStatus }),
+      }
+    );
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to update order status');
     }
     return data.order;
   },
@@ -230,14 +243,16 @@ export const orderService = {
     order: Order;
   }> {
     const headers = await getAuthHeaders();
-    const res = await fetch(`/api/payments/${encodeURIComponent(paymentId)}/refund`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to initiate refund');
+    const { ok, data } = await safeFetchJson<any>(
+      `/api/payments/${encodeURIComponent(paymentId)}/refund`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to initiate refund');
     }
     return data;
   },
@@ -254,14 +269,13 @@ export const orderService = {
     event: WebhookEventRecord;
   }> {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/admin/webhooks/simulate', {
+    const { ok, data } = await safeFetchJson<any>('/api/admin/webhooks/simulate', {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Webhook simulation failed');
+    if (!ok) {
+      throw new Error(data?.error || 'Webhook simulation failed');
     }
     return data;
   },

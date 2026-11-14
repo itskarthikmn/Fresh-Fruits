@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { doc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import {
   OperationType,
@@ -9,6 +9,7 @@ import {
   getAuthHeaders,
   googleProvider,
   handleFirestoreError,
+  safeFetchJson,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -48,11 +49,64 @@ interface StoreContextValue {
   loginWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (name: string, email: string, password: string) => Promise<void>;
   logoutUser: () => Promise<void>;
-  saveProfile: (updates: Partial<UserProfile>) => Promise<void>;
+  saveProfile: (updates: Partial<UserProfile>, silent?: boolean) => Promise<UserProfile>;
   toggleDemoAdminRole: () => Promise<boolean>;
 }
 
 const StoreContext = createContext<StoreContextValue | undefined>(undefined);
+
+function mergeUserProfiles(
+  primary: Partial<UserProfile> | null | undefined,
+  secondary: Partial<UserProfile> | null | undefined,
+  fallbackUser: User
+): UserProfile {
+  const now = new Date().toISOString();
+  const isBootstrappedAdmin =
+    fallbackUser.email?.toLowerCase() === 'thekarthikmn@gmail.com' && fallbackUser.emailVerified;
+
+  const role: 'customer' | 'admin' =
+    primary?.role === 'admin' || secondary?.role === 'admin' || isBootstrappedAdmin
+      ? 'admin'
+      : 'customer';
+
+  return {
+    uid: fallbackUser.uid,
+    name:
+      (primary?.name && primary.name.trim()) ||
+      (secondary?.name && secondary.name.trim()) ||
+      fallbackUser.displayName ||
+      fallbackUser.email?.split('@')[0] ||
+      'Customer',
+    email:
+      (primary?.email && primary.email.trim()) ||
+      (secondary?.email && secondary.email.trim()) ||
+      fallbackUser.email ||
+      '',
+    phone:
+      (primary?.phone && primary.phone.trim()) ||
+      (secondary?.phone && secondary.phone.trim()) ||
+      '',
+    address:
+      (primary?.address && primary.address.trim()) ||
+      (secondary?.address && secondary.address.trim()) ||
+      '',
+    city:
+      (primary?.city && primary.city.trim()) ||
+      (secondary?.city && secondary.city.trim()) ||
+      '',
+    state:
+      (primary?.state && primary.state.trim()) ||
+      (secondary?.state && secondary.state.trim()) ||
+      '',
+    pinCode:
+      (primary?.pinCode && primary.pinCode.trim()) ||
+      (secondary?.pinCode && secondary.pinCode.trim()) ||
+      '',
+    role,
+    createdAt: primary?.createdAt || secondary?.createdAt || now,
+    updatedAt: primary?.updatedAt || secondary?.updatedAt || now,
+  };
+}
 
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -61,7 +115,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [authReady, setAuthReady] = useState(false);
   const [razorpayMode, setRazorpayMode] = useState<
     'razorpay_live_test_sdk' | 'razorpay_sandbox_engine'
-  >('razorpay_sandbox_engine');
+  >('razorpay_live_test_sdk');
 
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
@@ -107,37 +161,83 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
+      let firestoreProfile: UserProfile | null = null;
+
+      // 1. Read saved customer profile & delivery address directly from Firestore `users/{uid}`
+      try {
+        const snap = await getDoc(doc(db, 'users', user.uid));
+        if (snap.exists()) {
+          firestoreProfile = snap.data() as UserProfile;
+          const initialMerged = mergeUserProfiles(firestoreProfile, null, user);
+          setUserProfile(initialMerged);
+          setIsAdmin(initialMerged.role === 'admin');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+          handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+        }
+      }
+
+      // 2. Sync with backend `/api/auth/me` while preserving non-empty Firestore delivery fields
       try {
         const headers = await getAuthHeaders();
-        const res = await fetch('/api/auth/me', { headers });
-        if (res.ok) {
-          const data = await res.json();
-          setUserProfile(data.user);
-          setIsAdmin(Boolean(data.isAdmin));
+        const { ok, data } = await safeFetchJson<any>('/api/auth/me', { headers });
+        if (ok && data?.user) {
+          const merged = mergeUserProfiles(firestoreProfile, data.user, user);
+          setUserProfile(merged);
+          setIsAdmin(Boolean(data.isAdmin) || merged.role === 'admin');
           if (data.razorpayMode) {
             setRazorpayMode(data.razorpayMode);
           }
 
+          // If Firestore was missing fields or had richer fields than backend, keep both in sync
           try {
-            await setDoc(doc(db, 'users', user.uid), data.user, { merge: true });
+            if (!firestoreProfile) {
+              await setDoc(doc(db, 'users', user.uid), merged);
+            } else if (
+              firestoreProfile.phone &&
+              !data.user.phone
+            ) {
+              await safeFetchJson('/api/auth/profile', {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify(merged),
+              });
+            }
           } catch {
             // Non-blocking
           }
-
-          const remoteCart = await cartService.loadUserCart(user.uid);
-          const localCart = cartService.loadLocalCart();
-          if (remoteCart.length > 0 && localCart.length === 0) {
-            setCartItems(remoteCart);
-            cartService.saveLocalCart(remoteCart);
-          } else if (localCart.length > 0) {
-            await cartService.saveUserCart(user.uid, localCart);
+        } else if (!firestoreProfile) {
+          const fallbackProfile = mergeUserProfiles(null, null, user);
+          setUserProfile(fallbackProfile);
+          setIsAdmin(fallbackProfile.role === 'admin');
+          try {
+            await setDoc(doc(db, 'users', user.uid), fallbackProfile);
+          } catch {
+            // Non-blocking
           }
-
-          await productService.seedFirestoreCatalogueIfAdmin(Boolean(data.isAdmin));
-          await refreshCatalogue();
         }
-      } catch (err) {
-        console.error('Error syncing authenticated user:', err);
+      } catch {
+        // If backend /api/auth/me is temporarily unreachable, ensure Firestore profile is active
+        if (!firestoreProfile) {
+          const fallbackProfile = mergeUserProfiles(null, null, user);
+          setUserProfile(fallbackProfile);
+          setIsAdmin(fallbackProfile.role === 'admin');
+        }
+      }
+
+      // 3. Synchronize customer cart from Firestore `carts/{uid}`
+      try {
+        const remoteCart = await cartService.loadUserCart(user.uid);
+        const localCart = cartService.loadLocalCart();
+        if (remoteCart.length > 0 && localCart.length === 0) {
+          setCartItems(remoteCart);
+          cartService.saveLocalCart(remoteCart);
+        } else if (localCart.length > 0) {
+          await cartService.saveUserCart(user.uid, localCart);
+        }
+      } catch {
+        // Non-blocking
       } finally {
         setAuthReady(true);
       }
@@ -261,6 +361,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           handleFirestoreError(err, OperationType.CREATE, `users/${cred.user.uid}`);
         }
       }
+      setUserProfile(newProfile);
       showToast('Account created. Welcome to FreshBasket!', 'success');
     },
     [showToast]
@@ -274,32 +375,84 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [showToast]);
 
   const saveProfile = useCallback(
-    async (updates: Partial<UserProfile>) => {
-      const headers = await getAuthHeaders();
-      const res = await fetch('/api/auth/profile', {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify(updates),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to update profile');
+    async (updates: Partial<UserProfile>, silent = false): Promise<UserProfile> => {
+      if (!firebaseUser) {
+        throw new Error('You must be signed in to save your profile.');
       }
-      setUserProfile(data.user);
-      showToast('Delivery profile saved.', 'success');
+
+      const now = new Date().toISOString();
+      const base = userProfile || mergeUserProfiles(null, null, firebaseUser);
+      const updatedProfile: UserProfile = {
+        uid: firebaseUser.uid,
+        name: String(updates.name !== undefined ? updates.name : base.name)
+          .trim()
+          .slice(0, 120) || 'Customer',
+        email: base.email || firebaseUser.email || '',
+        phone: String(updates.phone !== undefined ? updates.phone : base.phone)
+          .trim()
+          .slice(0, 20),
+        address: String(updates.address !== undefined ? updates.address : base.address)
+          .trim()
+          .slice(0, 300),
+        city: String(updates.city !== undefined ? updates.city : base.city)
+          .trim()
+          .slice(0, 80),
+        state: String(updates.state !== undefined ? updates.state : base.state)
+          .trim()
+          .slice(0, 80),
+        pinCode: String(updates.pinCode !== undefined ? updates.pinCode : base.pinCode)
+          .trim()
+          .slice(0, 12),
+        role: base.role,
+        createdAt: base.createdAt || now,
+        updatedAt: now,
+      };
+
+      // 1. Persist directly to Cloud Firestore `users/{uid}`
+      try {
+        await setDoc(doc(db, 'users', firebaseUser.uid), updatedProfile);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+          handleFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
+        }
+      }
+
+      // 2. Sync to backend `/api/auth/profile`
+      try {
+        const headers = await getAuthHeaders();
+        const { ok, data } = await safeFetchJson<any>('/api/auth/profile', {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify(updatedProfile),
+        });
+        if (ok && data?.user) {
+          setUserProfile(data.user);
+          if (!silent) {
+            showToast('Delivery profile saved.', 'success');
+          }
+          return data.user;
+        }
+      } catch {
+        // Firestore already updated above
+      }
+
+      setUserProfile(updatedProfile);
+      if (!silent) {
+        showToast('Delivery profile saved.', 'success');
+      }
+      return updatedProfile;
     },
-    [showToast]
+    [firebaseUser, userProfile, showToast]
   );
 
   const toggleDemoAdminRole = useCallback(async () => {
     const headers = await getAuthHeaders();
-    const res = await fetch('/api/auth/toggle-demo-admin', {
+    const { ok, data } = await safeFetchJson<any>('/api/auth/toggle-demo-admin', {
       method: 'POST',
       headers,
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to switch role');
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to switch role');
     }
     setIsAdmin(Boolean(data.isAdmin));
     if (data.user) {
