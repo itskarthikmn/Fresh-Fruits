@@ -6,10 +6,8 @@ import {
   Lock,
   ShieldCheck,
   ShoppingBag,
-  Sparkles,
   Truck,
 } from 'lucide-react';
-import { RazorpaySandboxModal } from '../components/RazorpaySandboxModal';
 import { useStore } from '../context/StoreContext';
 import { orderService } from '../services/orderService';
 import { CreateOrderResponse } from '../types';
@@ -76,7 +74,6 @@ export const CheckoutPage: React.FC = () => {
   const [processing, setProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeOrderSession, setActiveOrderSession] = useState<CreateOrderResponse | null>(null);
-  const [sandboxModalOpen, setSandboxModalOpen] = useState(false);
   const submitLockRef = useRef(false);
 
   // Restore session draft on page refresh during checkout
@@ -210,17 +207,6 @@ export const CheckoutPage: React.FC = () => {
     );
   }
 
-  const fillSampleAddress = () => {
-    setFullName(userProfile?.name || firebaseUser.displayName || 'Aarav Sharma');
-    setEmail(userProfile?.email || firebaseUser.email || 'aarav.sharma@example.com');
-    setPhone('9876543210');
-    setAddress('Flat 402, Green Valley Apartments, Indiranagar 100 Feet Road');
-    setCity('Bengaluru');
-    setStateName('Karnataka');
-    setPinCode('560038');
-    setInstructions('Leave basket with security guard if unanswered.');
-    setErrorMessage(null);
-  };
 
   const validateCustomerInput = (): string | null => {
     const cleanName = fullName.trim();
@@ -290,7 +276,7 @@ export const CheckoutPage: React.FC = () => {
     }
   };
 
-  const handleCheckoutSubmit = async (e: React.FormEvent, forceSandboxModal = false) => {
+  const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (processing || submitLockRef.current) return;
 
@@ -353,6 +339,7 @@ export const CheckoutPage: React.FC = () => {
         clientExpectedSubtotal: cartSummary.subtotal,
         existingOrderId: existingPendingOrderId,
         idempotencyKey,
+        saveToProfile,
       });
 
       setActiveOrderSession(orderResp);
@@ -364,74 +351,66 @@ export const CheckoutPage: React.FC = () => {
         );
       }
 
-      if (
-        !forceSandboxModal &&
-        orderResp.razorpayOrder.mode === 'razorpay_live_test_sdk' &&
-        orderResp.razorpayOrder.keyId
-      ) {
-        const sdkLoaded = await loadRazorpayCheckoutScript();
-        if (sdkLoaded && window.Razorpay) {
-          const options = {
-            key: orderResp.razorpayOrder.keyId,
-            amount: orderResp.razorpayOrder.amount,
-            currency: orderResp.razorpayOrder.currency,
-            name: 'FreshBasket',
-            description: `Fresh Fruit Order ${orderResp.order.orderId}`,
-            order_id: orderResp.razorpayOrder.id,
-            prefill: {
-              name: fullName.trim(),
-              email: email.trim(),
-              contact: normalizedPhone,
-            },
-            theme: {
-              color: '#1B4332',
-            },
-            handler: async (response: {
-              razorpay_payment_id: string;
-              razorpay_order_id: string;
-              razorpay_signature: string;
-            }) => {
-              await handleVerifyAndRedirect(
-                orderResp.order.orderId,
-                response.razorpay_order_id,
-                response.razorpay_payment_id,
-                response.razorpay_signature
-              );
-            },
-            modal: {
-              ondismiss: () => {
-                setProcessing(false);
-                submitLockRef.current = false;
-                navigate(
-                  `/payment/result?orderId=${encodeURIComponent(
-                    orderResp.order.orderId
-                  )}&dismissed=true`
-                );
-              },
-            },
-          };
-          const rzp = new window.Razorpay(options);
-          rzp.on('payment.failed', (failureResp: any) => {
+      const sdkLoaded = await loadRazorpayCheckoutScript();
+      if (!sdkLoaded || !window.Razorpay) {
+        throw new Error(
+          'Could not load Razorpay Checkout. Check your connection or disable content blockers, then try again. Your order is saved and no payment was taken.'
+        );
+      }
+      const options = {
+        key: orderResp.razorpayOrder.keyId,
+        amount: orderResp.razorpayOrder.amount,
+        currency: orderResp.razorpayOrder.currency,
+        name: 'FreshBasket',
+        description: `Fresh Fruit Order ${orderResp.order.orderId}`,
+        order_id: orderResp.razorpayOrder.id,
+        prefill: {
+          name: fullName.trim(),
+          email: email.trim(),
+          contact: normalizedPhone,
+        },
+        theme: {
+          color: '#1B4332',
+        },
+        handler: async (response: {
+          razorpay_payment_id: string;
+          razorpay_order_id: string;
+          razorpay_signature: string;
+        }) => {
+          await handleVerifyAndRedirect(
+            orderResp.order.orderId,
+            response.razorpay_order_id,
+            response.razorpay_payment_id,
+            response.razorpay_signature
+          );
+        },
+        modal: {
+          ondismiss: () => {
             setProcessing(false);
             submitLockRef.current = false;
-            const reason =
-              failureResp?.error?.description ||
-              failureResp?.error?.reason ||
-              'Payment declined by bank during Razorpay checkout.';
             navigate(
               `/payment/result?orderId=${encodeURIComponent(
                 orderResp.order.orderId
-              )}&error=${encodeURIComponent(reason)}`
+              )}&dismissed=true`
             );
-          });
-          rzp.open();
-          return;
-        }
-      }
-
-      setSandboxModalOpen(true);
-      setProcessing(false);
-      submitLockRef.current = false;
+          },
+        },
+      };
+      const rzp = new window.Razorpay(options);
+      rzp.on('payment.failed', (failureResp: any) => {
+        setProcessing(false);
+        submitLockRef.current = false;
+        const reason =
+          failureResp?.error?.description ||
+          failureResp?.error?.reason ||
+          'Payment declined by bank during Razorpay checkout.';
+        navigate(
+          `/payment/result?orderId=${encodeURIComponent(
+            orderResp.order.orderId
+          )}&error=${encodeURIComponent(reason)}`
+        );
+      });
+      rzp.open();
     } catch (err: any) {
       setErrorMessage(err.message || 'Unable to initialize checkout order');
       await refreshCatalogue();
@@ -440,91 +419,6 @@ export const CheckoutPage: React.FC = () => {
     }
   };
 
-  const handleSandboxScenario = async (
-    scenario:
-      | 'success'
-      | 'failed'
-      | 'pending'
-      | 'tampered_signature'
-      | 'wrong_amount'
-      | 'webhook_before_callback'
-      | 'browser_disconnect'
-  ) => {
-    if (!activeOrderSession) return;
-    const localOrderId = activeOrderSession.order.orderId;
-    const razorpayOrderId = activeOrderSession.razorpayOrder.id;
-
-    try {
-      if (scenario === 'webhook_before_callback') {
-        const authResult = await orderService.sandboxAuthorizeTestPayment({
-          razorpayOrderId,
-          localOrderId,
-          simulateScenario: 'success',
-        });
-        await orderService.simulateWebhook({
-          eventType: 'payment.captured',
-          razorpayOrderId,
-          razorpayPaymentId: authResult.razorpay_payment_id,
-        });
-        setSandboxModalOpen(false);
-        await handleVerifyAndRedirect(
-          localOrderId,
-          authResult.razorpay_order_id,
-          authResult.razorpay_payment_id,
-          authResult.razorpay_signature || ''
-        );
-        return;
-      }
-
-      if (scenario === 'browser_disconnect') {
-        const authResult = await orderService.sandboxAuthorizeTestPayment({
-          razorpayOrderId,
-          localOrderId,
-          simulateScenario: 'success',
-        });
-        await orderService.simulateWebhook({
-          eventType: 'payment.captured',
-          razorpayOrderId,
-          razorpayPaymentId: authResult.razorpay_payment_id,
-        });
-        setSandboxModalOpen(false);
-        try {
-          sessionStorage.removeItem(CHECKOUT_DRAFT_KEY);
-        } catch {
-          // Ignore
-        }
-        clearCart();
-        await refreshCatalogue();
-        navigate(
-          `/payment/result?orderId=${encodeURIComponent(localOrderId)}&recoveredViaWebhook=true`
-        );
-        return;
-      }
-
-      const authResult = await orderService.sandboxAuthorizeTestPayment({
-        razorpayOrderId,
-        localOrderId,
-        simulateScenario: scenario,
-      });
-
-      setSandboxModalOpen(false);
-
-      if (scenario === 'failed' || scenario === 'pending') {
-        navigate(`/payment/result?orderId=${encodeURIComponent(localOrderId)}`);
-        return;
-      }
-
-      await handleVerifyAndRedirect(
-        localOrderId,
-        authResult.razorpay_order_id,
-        authResult.razorpay_payment_id,
-        authResult.razorpay_signature || ''
-      );
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Payment simulation error');
-      setSandboxModalOpen(false);
-    }
-  };
 
   return (
     <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
@@ -535,28 +429,20 @@ export const CheckoutPage: React.FC = () => {
           </p>
           <h1 className="font-display text-3xl font-bold text-[#14281D] mt-1">Secure Checkout</h1>
         </div>
-        <button
-          type="button"
-          onClick={fillSampleAddress}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1B4332] hover:text-[#2D6A4F]"
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          <span>Auto-Fill Sample Delivery Details</span>
-        </button>
       </div>
 
       {errorMessage && (
         <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-3 text-red-900">
           <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
           <div className="text-xs space-y-1">
-            <p className="font-semibold">Checkout Validation Notice</p>
+            <p className="font-semibold">Checkout could not continue</p>
             <p>{errorMessage}</p>
           </div>
         </div>
       )}
 
       <form
-        onSubmit={(e) => handleCheckoutSubmit(e, false)}
+        onSubmit={handleCheckoutSubmit}
         className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
       >
         {/* Customer & Delivery Details */}
@@ -774,36 +660,6 @@ export const CheckoutPage: React.FC = () => {
         </div>
       </form>
 
-      {activeOrderSession && (
-        <RazorpaySandboxModal
-          isOpen={sandboxModalOpen}
-          razorpayOrderId={activeOrderSession.razorpayOrder.id}
-          localOrderId={activeOrderSession.order.orderId}
-          amountInPaise={activeOrderSession.razorpayOrder.amount}
-          customerName={fullName}
-          customerEmail={email}
-          customerPhone={phone}
-          onSuccess={(resp) =>
-            handleVerifyAndRedirect(
-              activeOrderSession.order.orderId,
-              resp.razorpay_order_id,
-              resp.razorpay_payment_id,
-              resp.razorpay_signature
-            )
-          }
-          onDismiss={() => {
-            setSandboxModalOpen(false);
-            setProcessing(false);
-            submitLockRef.current = false;
-            navigate(
-              `/payment/result?orderId=${encodeURIComponent(
-                activeOrderSession.order.orderId
-              )}&dismissed=true`
-            );
-          }}
-          onSimulateEdgeCase={handleSandboxScenario}
-        />
-      )}
     </div>
   );
 };

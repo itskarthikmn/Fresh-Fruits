@@ -30,7 +30,6 @@ interface StoreContextValue {
   userProfile: UserProfile | null;
   isAdmin: boolean;
   authReady: boolean;
-  razorpayMode: 'razorpay_live_test_sdk' | 'razorpay_sandbox_engine';
   products: Product[];
   categories: CategoryItem[];
   loadingCatalogue: boolean;
@@ -50,7 +49,6 @@ interface StoreContextValue {
   registerWithEmail: (name: string, email: string, password: string) => Promise<void>;
   logoutUser: () => Promise<void>;
   saveProfile: (updates: Partial<UserProfile>, silent?: boolean) => Promise<UserProfile>;
-  toggleDemoAdminRole: () => Promise<boolean>;
 }
 
 const StoreContext = createContext<StoreContextValue | undefined>(undefined);
@@ -61,13 +59,9 @@ function mergeUserProfiles(
   fallbackUser: User
 ): UserProfile {
   const now = new Date().toISOString();
-  const isBootstrappedAdmin =
-    fallbackUser.email?.toLowerCase() === 'thekarthikmn@gmail.com' && fallbackUser.emailVerified;
-
+  // The server (/api/auth/me) is the only authority on roles; never elevate on the client.
   const role: 'customer' | 'admin' =
-    primary?.role === 'admin' || secondary?.role === 'admin' || isBootstrappedAdmin
-      ? 'admin'
-      : 'customer';
+    secondary?.role === 'admin' || (!secondary && primary?.role === 'admin') ? 'admin' : 'customer';
 
   return {
     uid: fallbackUser.uid,
@@ -113,9 +107,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [authReady, setAuthReady] = useState(false);
-  const [razorpayMode, setRazorpayMode] = useState<
-    'razorpay_live_test_sdk' | 'razorpay_sandbox_engine'
-  >('razorpay_live_test_sdk');
 
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
@@ -168,14 +159,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const snap = await getDoc(doc(db, 'users', user.uid));
         if (snap.exists()) {
           firestoreProfile = snap.data() as UserProfile;
-          const initialMerged = mergeUserProfiles(firestoreProfile, null, user);
-          setUserProfile(initialMerged);
-          setIsAdmin(initialMerged.role === 'admin');
+          setUserProfile(mergeUserProfiles(firestoreProfile, null, user));
         }
       } catch (err) {
-        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-          handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
-        }
+        // Non-fatal: the backend profile below is authoritative.
+        console.warn('Could not read saved profile from Firestore:', err);
       }
 
       // 2. Sync with backend `/api/auth/me` while preserving non-empty Firestore delivery fields
@@ -185,32 +173,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (ok && data?.user) {
           const merged = mergeUserProfiles(firestoreProfile, data.user, user);
           setUserProfile(merged);
-          setIsAdmin(Boolean(data.isAdmin) || merged.role === 'admin');
-          if (data.razorpayMode) {
-            setRazorpayMode(data.razorpayMode);
-          }
-
-          // If Firestore was missing fields or had richer fields than backend, keep both in sync
-          try {
-            if (!firestoreProfile) {
-              await setDoc(doc(db, 'users', user.uid), merged);
-            } else if (
-              firestoreProfile.phone &&
-              !data.user.phone
-            ) {
-              await safeFetchJson('/api/auth/profile', {
-                method: 'PUT',
-                headers,
-                body: JSON.stringify(merged),
-              });
-            }
-          } catch {
-            // Non-blocking
-          }
+          setIsAdmin(Boolean(data.isAdmin));
         } else if (!firestoreProfile) {
           const fallbackProfile = mergeUserProfiles(null, null, user);
           setUserProfile(fallbackProfile);
-          setIsAdmin(fallbackProfile.role === 'admin');
+          setIsAdmin(false);
           try {
             await setDoc(doc(db, 'users', user.uid), fallbackProfile);
           } catch {
@@ -220,9 +187,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } catch {
         // If backend /api/auth/me is temporarily unreachable, ensure Firestore profile is active
         if (!firestoreProfile) {
-          const fallbackProfile = mergeUserProfiles(null, null, user);
-          setUserProfile(fallbackProfile);
-          setIsAdmin(fallbackProfile.role === 'admin');
+          setUserProfile(mergeUserProfiles(null, null, user));
+          setIsAdmin(false);
         }
       }
 
@@ -445,27 +411,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [firebaseUser, userProfile, showToast]
   );
 
-  const toggleDemoAdminRole = useCallback(async () => {
-    const headers = await getAuthHeaders();
-    const { ok, data } = await safeFetchJson<any>('/api/auth/toggle-demo-admin', {
-      method: 'POST',
-      headers,
-    });
-    if (!ok) {
-      throw new Error(data?.error || 'Failed to switch role');
-    }
-    setIsAdmin(Boolean(data.isAdmin));
-    if (data.user) {
-      setUserProfile(data.user);
-    }
-    showToast(
-      data.isAdmin
-        ? 'Admin privileges enabled on server for portfolio demonstration.'
-        : 'Switched back to standard Customer role.',
-      'info'
-    );
-    return Boolean(data.isAdmin);
-  }, [showToast]);
 
   const cartSummary = cartService.calculateCartSummary(cartItems, products, couponCode);
 
@@ -476,7 +421,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         userProfile,
         isAdmin,
         authReady,
-        razorpayMode,
         products,
         categories,
         loadingCatalogue,
@@ -496,7 +440,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         registerWithEmail,
         logoutUser,
         saveProfile,
-        toggleDemoAdminRole,
       }}
     >
       {children}

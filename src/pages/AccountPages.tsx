@@ -23,7 +23,6 @@ export const AccountPage: React.FC = () => {
     isAdmin,
     saveProfile,
     logoutUser,
-    toggleDemoAdminRole,
   } = useStore();
   const navigate = useNavigate();
 
@@ -227,17 +226,9 @@ export const AccountPage: React.FC = () => {
               </span>
             </p>
             <p className="text-xs text-stone-500 leading-relaxed">
-              For portfolio evaluation, you can toggle Admin mode on your authenticated session to
-              test the Admin Dashboard, inventory management, order status transitions, and Razorpay
-              refunds.
+              Administrator access is granted by the store owner and verified on the server for
+              every admin request.
             </p>
-            <button
-              type="button"
-              onClick={toggleDemoAdminRole}
-              className="w-full py-2.5 px-4 rounded-xl border border-stone-300 hover:bg-stone-50 text-xs font-semibold text-[#14281D] transition-colors"
-            >
-              {isAdmin ? 'Switch Back to Customer Role' : 'Enable Portfolio Admin Access'}
-            </button>
           </div>
         </div>
       </div>

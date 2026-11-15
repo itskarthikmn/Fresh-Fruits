@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { isLegacyImageUrl } from '../server/catalogue.ts';
+import { assertGatewayPaymentMatchesOrder } from '../server/payments.ts';
+import { calculateServerPricing, toPaise } from '../server/pricing.ts';
+import { verifyPaymentSignature, verifyWebhookSignature } from '../server/razorpay.ts';
+import { HERO_BANNER_IMAGE, SEED_PRODUCTS } from '../src/data/seedProducts.ts';
+import type { Order } from '../src/types.ts';
+
+const SECRET = 'unit_test_key_secret';
+
+test('payment signature: valid HMAC-SHA256(order|payment) is accepted', () => {
+  const sig = crypto.createHmac('sha256', SECRET).update('order_ABC|pay_XYZ').digest('hex');
+  assert.equal(verifyPaymentSignature('order_ABC', 'pay_XYZ', sig, SECRET), true);
+});
+
+test('payment signature: tampered, swapped, truncated, non-hex and empty-secret are rejected', () => {
+  const sig = crypto.createHmac('sha256', SECRET).update('order_ABC|pay_XYZ').digest('hex');
+  assert.equal(verifyPaymentSignature('order_ABC', 'pay_OTHER', sig, SECRET), false);
+  assert.equal(verifyPaymentSignature('order_OTHER', 'pay_XYZ', sig, SECRET), false);
+  assert.equal(verifyPaymentSignature('order_ABC', 'pay_XYZ', sig.slice(0, 40), SECRET), false);
+  assert.equal(verifyPaymentSignature('order_ABC', 'pay_XYZ', 'z'.repeat(64), SECRET), false);
+  assert.equal(verifyPaymentSignature('order_ABC', 'pay_XYZ', sig, 'wrong_secret'), false);
+  assert.equal(verifyPaymentSignature('order_ABC', 'pay_XYZ', sig, ''), false);
+});
+
+test('webhook signature is computed over the exact raw bytes', () => {
+  const raw = Buffer.from('{"event":"payment.captured","x":1}');
+  const sig = crypto.createHmac('sha256', 'whsec').update(raw).digest('hex');
+  assert.equal(verifyWebhookSignature(raw, sig, 'whsec'), true);
+  // Re-serialised JSON (different whitespace) must not verify.
+  const reserialised = Buffer.from(JSON.stringify(JSON.parse(raw.toString()), null, 1));
+  assert.equal(verifyWebhookSignature(reserialised, sig, 'whsec'), false);
+  assert.equal(verifyWebhookSignature(raw, sig, ''), false);
+});
+
+test('server pricing: delivery fee, coupons and paise conversion', () => {
+  const apple = { ...SEED_PRODUCTS[0], price: 180 };
+  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 1 }]), {
+    subtotal: 180, deliveryFee: 30, discount: 0, totalAmount: 210,
+  });
+  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 2 }], 'fresh10'), {
+    subtotal: 360, deliveryFee: 30, discount: 36, totalAmount: 354,
+  });
+  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 3 }], 'ORCHARD50'), {
+    subtotal: 540, deliveryFee: 0, discount: 50, totalAmount: 490,
+  });
+  assert.equal(toPaise(354), 35400);
+});
+
+test('gateway payment must match order id, currency and exact amount', () => {
+  const order = { razorpayOrderId: 'order_1', totalAmount: 210 } as Order;
+  const ok = { id: 'pay_1', order_id: 'order_1', amount: 21000, currency: 'INR', status: 'captured' };
+  assert.doesNotThrow(() => assertGatewayPaymentMatchesOrder(order, ok));
+  assert.throws(() => assertGatewayPaymentMatchesOrder(order, { ...ok, amount: 20999 }), /amount mismatch/i);
+  assert.throws(() => assertGatewayPaymentMatchesOrder(order, { ...ok, order_id: 'order_2' }), /does not belong/);
+  assert.throws(() => assertGatewayPaymentMatchesOrder(order, { ...ok, currency: 'USD' }), /currency/i);
+});
+
+test('all 12 products have distinct images that exist in public/', () => {
+  assert.equal(SEED_PRODUCTS.length, 12);
+  const urls = SEED_PRODUCTS.map((p) => p.imageUrl);
+  assert.equal(new Set(urls).size, 12, 'image URLs must be unique per product');
+  for (const p of SEED_PRODUCTS) {
+    assert.equal(p.imageUrl, `/images/products/${p.id}.jpg`);
+    const file = path.join(process.cwd(), 'public', p.imageUrl);
+    assert.ok(fs.existsSync(file), `missing ${file}`);
+    assert.ok(fs.statSync(file).size < 200 * 1024, `${p.imageUrl} should be optimised (<200KB)`);
+  }
+  assert.ok(fs.existsSync(path.join(process.cwd(), 'public', HERO_BANNER_IMAGE)));
+});
+
+test('legacy image references are detected for migration', () => {
+  assert.equal(isLegacyImageUrl('/src/assets/images/product_kashmir_apples_1.jpg'), true);
+  assert.equal(isLegacyImageUrl('fruit://kiwi'), true);
+  assert.equal(isLegacyImageUrl(''), true);
+  assert.equal(isLegacyImageUrl('/images/products/kiwi.jpg'), false);
+});

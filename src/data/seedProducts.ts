@@ -1,6 +1,11 @@
-import { CategoryItem, Product } from '../types';
+import type { CategoryItem, Product } from '../types';
 
-export const HERO_BANNER_IMAGE = '/src/assets/images/hero_fresh_fruits_basket_1794570400025.jpg';
+/** Every product has its own optimized photo in public/images/products/<product-id>.jpg. */
+export function productImagePath(productId: string): string {
+  return `/images/products/${productId}.jpg`;
+}
+
+export const HERO_BANNER_IMAGE = '/images/hero-fruit-assortment.jpg';
 
 export const SEED_CATEGORIES: CategoryItem[] = [
   {
@@ -65,7 +70,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 180,
     unit: 'kg',
     stock: 42,
-    imageUrl: '/src/assets/images/product_kashmir_apples_1794570400451.jpg',
+    imageUrl: productImagePath('kashmir-apples'),
     featured: true,
     bestSeller: true,
     seasonal: false,
@@ -83,7 +88,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 60,
     unit: 'dozen',
     stock: 55,
-    imageUrl: 'fruit://robusta-bananas',
+    imageUrl: productImagePath('robusta-bananas'),
     featured: false,
     bestSeller: true,
     seasonal: false,
@@ -101,7 +106,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 100,
     unit: 'kg',
     stock: 38,
-    imageUrl: '/src/assets/images/product_nagpur_oranges_1794570404068.jpg',
+    imageUrl: productImagePath('nagpur-oranges'),
     featured: true,
     bestSeller: true,
     seasonal: true,
@@ -119,7 +124,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 120,
     unit: 'kg',
     stock: 30,
-    imageUrl: 'fruit://green-grapes',
+    imageUrl: productImagePath('green-grapes'),
     featured: false,
     bestSeller: false,
     seasonal: false,
@@ -137,7 +142,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 140,
     unit: 'kg',
     stock: 26,
-    imageUrl: 'fruit://red-grapes',
+    imageUrl: productImagePath('red-grapes'),
     featured: false,
     bestSeller: false,
     seasonal: false,
@@ -155,7 +160,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 150,
     unit: '250g',
     stock: 24,
-    imageUrl: '/src/assets/images/product_fresh_strawberries_1794570402023.jpg',
+    imageUrl: productImagePath('fresh-strawberries'),
     featured: true,
     bestSeller: true,
     seasonal: true,
@@ -173,7 +178,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 250,
     unit: 'kg',
     stock: 18,
-    imageUrl: '/src/assets/images/product_alphonso_mangoes_1794570403159.jpg',
+    imageUrl: productImagePath('alphonso-mangoes'),
     featured: true,
     bestSeller: true,
     seasonal: true,
@@ -191,7 +196,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 50,
     unit: 'kg',
     stock: 35,
-    imageUrl: 'fruit://watermelon',
+    imageUrl: productImagePath('watermelon'),
     featured: false,
     bestSeller: false,
     seasonal: true,
@@ -209,7 +214,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 160,
     unit: 'kg',
     stock: 28,
-    imageUrl: 'fruit://pomegranate',
+    imageUrl: productImagePath('pomegranate'),
     featured: false,
     bestSeller: true,
     seasonal: true,
@@ -227,7 +232,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 180,
     unit: '500g',
     stock: 20,
-    imageUrl: 'fruit://kiwi',
+    imageUrl: productImagePath('kiwi'),
     featured: false,
     bestSeller: false,
     seasonal: false,
@@ -245,7 +250,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 70,
     unit: 'piece',
     stock: 22,
-    imageUrl: 'fruit://pineapple',
+    imageUrl: productImagePath('pineapple'),
     featured: false,
     bestSeller: false,
     seasonal: false,
@@ -263,7 +268,7 @@ export const SEED_PRODUCTS: Product[] = [
     price: 60,
     unit: 'kg',
     stock: 32,
-    imageUrl: 'fruit://papaya',
+    imageUrl: productImagePath('papaya'),
     featured: false,
     bestSeller: false,
     seasonal: false,

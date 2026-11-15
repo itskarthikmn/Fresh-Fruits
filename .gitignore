@@ -10,3 +10,7 @@ coverage/
 *firebase-adminsdk*.json
 firebase-service-account.json
 
+.vercel/
+*service-account*.json
+*serviceAccount*.json
+public/assets/aistudio/

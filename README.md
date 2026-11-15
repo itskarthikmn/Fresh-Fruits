@@ -1,52 +1,76 @@
-# FreshBasket – Full-Stack Fruit E-Commerce Platform
+# FreshBasket – Fresh Fruit E-Commerce
 
-**Tagline:** *"Freshness Delivered to Your Doorstep."*
+React + TypeScript + Tailwind (Vite) frontend, Express + TypeScript API, Firebase Authentication,
+Cloud Firestore (`fresh-fruits-23`, database `(default)`, asia-south1) and Razorpay Standard Checkout.
 
-FreshBasket is a full-stack fruit e-commerce platform built with React, TypeScript, Tailwind CSS, Express.js, Firebase Authentication, Cloud Firestore, and Razorpay Standard Checkout (Test Mode).
+## Architecture
 
----
+| Piece | Where | Notes |
+| --- | --- | --- |
+| Frontend | `src/` → built to `dist/` | Served by Vercel's CDN. SPA routes rewrite to `index.html`. |
+| API | `server/app.ts` | One Express app. On Vercel it is the single serverless function `api/index.ts`. |
+| Local server | `server.ts` | `npm run dev` (Vite middleware) / `npm start` (serves `dist/`). Not used on Vercel. |
+| Data | Cloud Firestore via Firebase Admin SDK | Firestore is the only source of truth. No local/in-memory store. |
+| Product images | `public/images/products/<product-id>.jpg` | 800×600, optimised. Credits: `public/images/credits.txt`. |
 
-## 1. Architecture Overview
+Vercel routing (`vercel.json`): `/api/(.*)` → `api/index.ts` (Express sees the original path);
+everything else except `/assets/*` and `/images/*` → `index.html`. Unknown `/api/*` routes return JSON 404.
 
-- **Frontend (`/src`)**:
-  - React 19 + TypeScript + React Router (`/` Home, `/shop`, `/category/:category`, `/product/:id`, `/cart`, `/checkout`, `/payment/result`, `/account`, `/account/orders`, `/account/orders/:id`, `/login`, `/register`, and `/admin/*` routes).
-  - Persistent cart synchronization across `localStorage` (guest) and Cloud Firestore (`carts/{userId}`).
-- **Backend (`/server.ts`)**:
-  - Express.js REST API + Razorpay Node.js SDK + cryptographic HMAC-SHA256 payment & webhook verification.
-  - Concurrency-safe inventory reservation & deduction mutex so stock is deducted **only once** upon verified payment capture.
-- **Database & Security (`/firestore.rules`, `/firebase-blueprint.json`)**:
-  - Cloud Firestore collections: `users`, `products`, `categories`, `carts`, `orders`, `payments`, `refunds`, and `webhookEvents`.
-  - Strict Firestore security rules enforcing owner-only customer access and server/admin-only payment status mutations.
+### Payment flow
 
----
+1. `POST /api/payments/create-order` (auth): prices are read from Firestore on the server, amount
+   converted to paise, Razorpay order created, `orders/{id}` + `payments/{id}` written. The same cart
+   re-submitted by the same customer reuses the unpaid order (idempotency key) instead of duplicating it.
+2. Razorpay Checkout opens in the browser with the public key id only.
+3. `POST /api/payments/verify` (auth): HMAC-SHA256 signature check with `RAZORPAY_KEY_SECRET`, then the
+   payment is fetched from Razorpay and must match order id, currency and exact amount; `authorized`
+   payments are captured. The order is marked paid in a Firestore transaction that deducts stock once.
+4. `POST /api/payments/webhook`: signature checked over the raw body with `RAZORPAY_WEBHOOK_SECRET`;
+   events are de-duplicated in `webhookEvents/{eventId}`; `payment.captured` / `order.paid` /
+   `payment.failed` update the same transactional state. A late `payment.failed` never downgrades a paid order.
+5. `GET /api/payments/status/:orderId` reconciles with Razorpay if the browser closed before step 3.
 
-## 2. Environment Variables (`.env.example`)
+There is no simulated payment path. If Razorpay or Firebase credentials are missing, the API returns
+JSON `503 SERVER_NOT_CONFIGURED`.
 
-Configure the following server-side variables in your environment:
+### Admin access
 
-```env
-GEMINI_API_KEY="MY_GEMINI_API_KEY"
-APP_URL="MY_APP_URL"
-RAZORPAY_KEY_ID="rzp_test_YOUR_KEY_ID"
-RAZORPAY_KEY_SECRET="YOUR_RAZORPAY_TEST_KEY_SECRET"
-RAZORPAY_WEBHOOK_SECRET="YOUR_RAZORPAY_WEBHOOK_SECRET"
+Admin = the verified bootstrap email in `server/config.ts` (same as `firestore.rules`) **or** a verified
+user with an `admins/{uid}` document. Create those documents in the Firebase console.
+
+## Environment variables (Vercel → Settings → Environment Variables → Production)
+
+| Name | Required | Value |
+| --- | --- | --- |
+| `FIREBASE_SERVICE_ACCOUNT_KEY` | yes | Service-account JSON for `fresh-fruits-23` (raw JSON or base64). Other projects are rejected. |
+| `RAZORPAY_KEY_ID` | yes | `rzp_test_…` (Test Mode) |
+| `RAZORPAY_KEY_SECRET` | yes | Razorpay key secret |
+| `RAZORPAY_WEBHOOK_SECRET` | yes | Secret configured on the Razorpay webhook |
+
+All are server-only — never prefix them with `VITE_`. See `.env.example`. After deploying, check
+`GET /api/health`: it reports which pieces are configured without revealing values.
+
+Razorpay webhook: URL `https://<your-domain>/api/payments/webhook`, events `payment.captured`,
+`payment.failed`, `order.paid`.
+
+Firebase Authentication → Settings → Authorized domains must include your Vercel domain.
+
+## Commands
+
+```bash
+npm ci                 # install from package-lock.json
+npm run dev            # local dev server (needs .env)
+npm run typecheck      # tsc --noEmit
+npm run build          # production frontend build
+npm test               # unit + API tests (emulator suite skips unless emulators run)
+npm run test:emulator  # full end-to-end suite on the Firebase Auth + Firestore emulators
+                       # (needs firebase-tools: npx firebase-tools …, and Java 11+)
 ```
 
-*Note: If `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` are not yet set in the environment, the backend automatically activates its built-in cryptographic HMAC-SHA256 Razorpay Test Mode Sandbox Engine so every checkout, signature verification, webhook, and refund flow works out of the box.*
+## Deploying Firestore rules
 
----
+`firestore.rules` is not deployed by Vercel. Deploy it with the Firebase CLI:
 
-## 3. Razorpay Test Mode Payment & Webhook Workflow
-
-1. **Authoritative Order Creation (`POST /api/payments/create-order`)**:
-   - Reads live fruit prices and stock from the backend/Firestore catalogue.
-   - Calculates subtotal, delivery fee (₹40 below ₹500, FREE ₹500+), promo discounts (`FRESH10`, `WELCOME50`), and converts INR to paise (`amount * 100`).
-   - Creates a Razorpay order and stores a `Pending Payment` local order.
-2. **Signature Verification (`POST /api/payments/verify`)**:
-   - Computes `HMAC_SHA256(razorpay_order_id + "|" + razorpay_payment_id, RAZORPAY_KEY_SECRET)` using `crypto.timingSafeEqual`.
-   - Verifies captured payment status and exact amount in paise before marking the order `Confirmed` and deducting inventory.
-3. **Webhook Handling (`POST /api/webhooks/razorpay`)**:
-   - Verifies `X-Razorpay-Signature` against the raw request body using `RAZORPAY_WEBHOOK_SECRET`.
-   - Deduplicates repeated webhook deliveries via `webhookEvents/{eventId}`.
-4. **Refund Management (`POST /api/payments/:paymentId/refund`)**:
-   - Admin-protected endpoint supporting full and partial refunds and automatic stock restoration on full refund.
+```bash
+npx firebase-tools deploy --only firestore:rules --project fresh-fruits-23
+```

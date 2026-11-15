@@ -100,6 +100,9 @@ export const Footer: React.FC = () => {
             <Link to="/admin" className="hover:text-white transition-colors">
               Admin Portal
             </Link>
+            <a href="/images/credits.txt" className="hover:text-white transition-colors">
+              Photo Credits
+            </a>
           </div>
         </div>
       </div>

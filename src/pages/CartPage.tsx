@@ -111,6 +111,7 @@ export const CartPage: React.FC = () => {
                   <ResilientFruitImage
                     src={product.imageUrl}
                     alt={product.name}
+                    productId={product.id}
                     className="w-full h-full"
                   />
                 </Link>

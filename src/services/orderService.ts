@@ -30,6 +30,7 @@ export const orderService = {
     abortOnPriceChange?: boolean;
     existingOrderId?: string;
     idempotencyKey?: string;
+    saveToProfile?: boolean;
   }): Promise<CreateOrderResponse> {
     const headers = await getAuthHeaders();
     const { ok, status, data } = await safeFetchJson<any>('/api/payments/create-order', {
@@ -77,30 +78,6 @@ export const orderService = {
     return data;
   },
 
-  async sandboxAuthorizeTestPayment(payload: {
-    razorpayOrderId: string;
-    localOrderId: string;
-    simulateScenario?: 'success' | 'failed' | 'pending' | 'tampered_signature' | 'wrong_amount';
-  }): Promise<{
-    status?: string;
-    razorpay_order_id: string;
-    razorpay_payment_id: string;
-    razorpay_signature?: string;
-    error?: string;
-    message?: string;
-  }> {
-    const headers = await getAuthHeaders();
-    const { ok, status, data } = await safeFetchJson<any>('/api/payments/sandbox-authorize', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-
-    if (!ok) {
-      throw new Error(data?.error || `Sandbox test authorization failed (HTTP ${status})`);
-    }
-    return data;
-  },
 
   async fetchMyOrders(): Promise<Order[]> {
     if (auth.currentUser) {
@@ -257,26 +234,4 @@ export const orderService = {
     return data;
   },
 
-  async simulateWebhook(payload: {
-    eventType: 'payment.captured' | 'payment.failed' | 'order.paid';
-    razorpayOrderId: string;
-    razorpayPaymentId?: string;
-    eventId?: string;
-    tamperSignature?: boolean;
-  }): Promise<{
-    received: boolean;
-    duplicate: boolean;
-    event: WebhookEventRecord;
-  }> {
-    const headers = await getAuthHeaders();
-    const { ok, data } = await safeFetchJson<any>('/api/admin/webhooks/simulate', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    if (!ok) {
-      throw new Error(data?.error || 'Webhook simulation failed');
-    }
-    return data;
-  },
 };

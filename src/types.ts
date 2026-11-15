@@ -120,6 +120,11 @@ export interface Order {
   orderStatus: OrderStatus;
   createdAt: string;
   updatedAt: string;
+  /** Server-managed fields (written only by the backend via the Admin SDK). */
+  paymentRecordId?: string;
+  razorpayPaymentId?: string;
+  paidAt?: string;
+  stockDeducted?: boolean;
 }
 
 export interface PaymentRecord {
@@ -156,7 +161,13 @@ export interface WebhookEventRecord {
   razorpayOrderId: string;
   razorpayPaymentId: string;
   processedAt: string;
-  status: 'PROCESSED' | 'IGNORED_DUPLICATE' | 'IGNORED_STALE';
+  status:
+    | 'PROCESSED'
+    | 'IGNORED_DUPLICATE'
+    | 'IGNORED_STALE'
+    | 'IGNORED_UNKNOWN_ORDER'
+    | 'IGNORED_UNHANDLED_EVENT'
+    | 'REJECTED_AMOUNT_MISMATCH';
   summary?: string;
 }
 
@@ -167,8 +178,9 @@ export interface CreateOrderResponse {
     id: string;
     amount: number;
     currency: 'INR';
+    /** Public Razorpay key id (never the secret). */
     keyId: string;
-    mode: 'razorpay_live_test_sdk' | 'razorpay_sandbox_engine';
   };
   priceChangedWarnings?: string[];
+  reusedExistingOrder?: boolean;
 }

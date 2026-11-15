@@ -69,7 +69,6 @@ export const AdminPortalPage: React.FC = () => {
     products,
     refreshCatalogue,
     showToast,
-    toggleDemoAdminRole,
   } = useStore();
   const location = useLocation();
 
@@ -153,23 +152,10 @@ export const AdminPortalPage: React.FC = () => {
             Admin Role Required (RBAC Guard)
           </h1>
           <p className="text-xs text-stone-600 leading-relaxed">
-            Your account (<span className="font-mono">{firebaseUser.email}</span>) currently has the{' '}
-            <span className="font-mono font-semibold">customer</span> role. For portfolio
-            evaluation, you can elevate your session to Admin below to inspect inventory, orders,
-            webhooks, and Razorpay refunds.
+            Your account (<span className="font-mono">{firebaseUser.email}</span>) does not have
+            administrator access. If you are the store owner, sign in with the administrator
+            account or ask an existing administrator to grant access.
           </p>
-          <button
-            type="button"
-            onClick={async () => {
-              const elevated = await toggleDemoAdminRole();
-              if (elevated) {
-                await loadAdminData();
-              }
-            }}
-            className="px-6 py-3 rounded-xl bg-[#1B4332] hover:bg-[#143325] text-white text-xs font-semibold transition-colors"
-          >
-            Enable Admin Role for Portfolio Demo
-          </button>
         </div>
       </div>
     );
@@ -246,31 +232,6 @@ export const AdminPortalPage: React.FC = () => {
     }
   };
 
-  const handleTriggerWebhook = async (
-    eventType: 'payment.captured' | 'payment.failed' | 'order.paid',
-    razorpayOrderId: string,
-    razorpayPaymentId?: string,
-    duplicateEventId?: string
-  ) => {
-    try {
-      const res = await orderService.simulateWebhook({
-        eventType,
-        razorpayOrderId,
-        razorpayPaymentId,
-        eventId: duplicateEventId,
-      });
-      showToast(
-        res.duplicate
-          ? `Idempotency verified: Duplicate webhook ${res.event.eventId} ignored.`
-          : `Processed signed webhook ${eventType} (${res.event.eventId}).`,
-        res.duplicate ? 'info' : 'success'
-      );
-      await loadAdminData();
-      await refreshCatalogue();
-    } catch (err: any) {
-      showToast(err.message || 'Webhook dispatch failed', 'error');
-    }
-  };
 
   const currentPath = location.pathname.replace(/\/+$/, '') || '/admin';
 
@@ -315,7 +276,7 @@ export const AdminPortalPage: React.FC = () => {
                 price: 120,
                 unit: 'kg',
                 stock: 25,
-                imageUrl: 'fruit://mango',
+                imageUrl: '',
                 origin: 'Ratnagiri, Maharashtra',
                 featured: false,
                 bestSeller: false,
@@ -704,7 +665,7 @@ export const AdminPortalPage: React.FC = () => {
                       <th className="py-3.5 px-4">Payment ID</th>
                       <th className="py-3.5 px-4">Amount</th>
                       <th className="py-3.5 px-4">Status & HMAC</th>
-                      <th className="py-3.5 px-4 text-right">Webhook / Refund Actions</th>
+                      <th className="py-3.5 px-4 text-right">Refund Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100">
@@ -736,19 +697,6 @@ export const AdminPortalPage: React.FC = () => {
                           </span>
                         </td>
                         <td className="py-3.5 px-4 text-right space-x-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleTriggerWebhook(
-                                'payment.captured',
-                                pay.razorpayOrderId,
-                                pay.razorpayPaymentId || undefined
-                              )
-                            }
-                            className="px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-800 font-semibold text-[11px]"
-                          >
-                            Webhook: Captured
-                          </button>
                           {(pay.status === 'CAPTURED' || pay.status === 'PARTIALLY_REFUNDED') && (
                             <button
                               type="button"
@@ -777,32 +725,15 @@ export const AdminPortalPage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <Webhook className="w-5 h-5 text-[#1B4332]" />
                 <h3 className="font-display font-bold text-base text-[#14281D]">
-                  Razorpay Webhook Event Log (`POST /api/webhooks/razorpay`)
+                  Razorpay Webhook Event Log (`POST /api/payments/webhook`)
                 </h3>
               </div>
-              {webhookEvents.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const last = webhookEvents[0];
-                    handleTriggerWebhook(
-                      last.eventType as any,
-                      last.razorpayOrderId,
-                      last.razorpayPaymentId,
-                      last.eventId
-                    );
-                  }}
-                  className="px-3 py-1.5 rounded-xl border border-stone-300 hover:bg-stone-50 text-xs font-semibold text-stone-700"
-                >
-                  Replay Last Webhook (Test Idempotency)
-                </button>
-              )}
             </div>
 
             {webhookEvents.length === 0 ? (
               <p className="text-xs text-stone-500">
-                No webhook events received yet. Use the “Webhook: Captured” button above on any
-                payment row to dispatch a signed `X-Razorpay-Signature` payload.
+                No webhook events received yet. Configure a Razorpay webhook pointing to
+                /api/payments/webhook (events: payment.captured, payment.failed, order.paid).
               </p>
             ) : (
               <div className="divide-y divide-stone-100 text-xs">

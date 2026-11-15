@@ -80,6 +80,7 @@ export const HomePage: React.FC = () => {
                 <ResilientFruitImage
                   src={HERO_BANNER_IMAGE}
                   alt="FreshBasket assortment of Kashmir apples, Alphonso mangoes, Nagpur oranges and berries"
+                  priority
                   className="w-full h-full"
                 />
                 <div className="absolute bottom-4 left-4 right-4 sm:right-auto bg-white/95 backdrop-blur-xs px-4 py-3 rounded-xl border border-stone-200/90 shadow-sm">

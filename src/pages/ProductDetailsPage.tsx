@@ -81,6 +81,8 @@ export const ProductDetailsPage: React.FC = () => {
             <ResilientFruitImage
               src={product.imageUrl}
               alt={product.name}
+              productId={product.id}
+              priority
               className="w-full h-full"
             />
           </div>
