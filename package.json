@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --target=node20 --packages=external --outfile=api/index.js --footer:js=\"module.exports = module.exports.default || module.exports.app || module.exports;\"",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --target=node20 --external:@google-cloud/firestore --external:@grpc/grpc-js --external:@grpc/proto-loader --external:express --external:razorpay --external:dotenv --external:firebase --external:firebase/* --external:vite --outfile=api/index.js --footer:js=\"module.exports = module.exports.default || module.exports.app || module.exports;\"",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

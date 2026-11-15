@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
 import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 import { getApps as getClientApps, initializeApp as initializeClientApp } from 'firebase/app';
 import { collection, doc, getDocs, getFirestore as getClientFirestore, setDoc } from 'firebase/firestore';
@@ -114,6 +115,7 @@ const adminApp =
         projectId: firebaseConfig.projectId,
       });
 
+const adminAuth = getAdminAuth(adminApp);
 const adminDb = getAdminFirestore(adminApp, '(default)');
 
 // Initialize Firebase Client SDK on Node.js backend targeting (default)
@@ -548,76 +550,6 @@ interface VerifiedAuthUser {
 }
 
 const tokenCache = new Map<string, { user: VerifiedAuthUser; expiresAt: number }>();
-let googleCertsCache: { certs: Record<string, string>; expiresAt: number } | null = null;
-
-async function getGoogleSecureTokenCerts(): Promise<Record<string, string>> {
-  if (googleCertsCache && googleCertsCache.expiresAt > Date.now()) {
-    return googleCertsCache.certs;
-  }
-  const resp = await fetch(
-    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
-  );
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch Google SecureToken certificates: HTTP ${resp.status}`);
-  }
-  const certs = (await resp.json()) as Record<string, string>;
-  googleCertsCache = {
-    certs,
-    expiresAt: Date.now() + 50 * 60 * 1000,
-  };
-  return certs;
-}
-
-async function verifyFirebaseJwtWithNodeCrypto(idToken: string): Promise<{
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-  name?: string;
-} | null> {
-  const parts = idToken.split('.');
-  if (parts.length !== 3) return null;
-  const [headerB64, payloadB64, signatureB64] = parts;
-
-  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
-    alg?: string;
-    kid?: string;
-  };
-  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
-    iss?: string;
-    aud?: string;
-    sub?: string;
-    exp?: number;
-    email?: string;
-    email_verified?: boolean;
-    name?: string;
-  };
-
-  if (header.alg !== 'RS256' || !header.kid) return null;
-  if (payload.aud !== firebaseConfig.projectId) return null;
-  if (payload.iss !== `https://securetoken.google.com/${firebaseConfig.projectId}`) return null;
-  if (!payload.sub || typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now()) {
-    return null;
-  }
-
-  const certs = await getGoogleSecureTokenCerts();
-  const certPem = certs[header.kid];
-  if (!certPem) return null;
-
-  const isSignatureValid = crypto.verify(
-    'RSA-SHA256',
-    Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
-    certPem,
-    Buffer.from(signatureB64, 'base64url')
-  );
-  if (!isSignatureValid) return null;
-
-  return {
-    uid: payload.sub,
-    email: (payload.email || '').toLowerCase(),
-    emailVerified: Boolean(payload.email_verified),
-    name: payload.name,
-  };
-}
 
 async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser | null> {
   const cached = tokenCache.get(idToken);
@@ -630,19 +562,21 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser 
     return u;
   }
 
-  // Primary cryptographic RS256 verification using Node's native crypto module (no ESM-only jose/jwks-rsa dependency)
+  // Primary verification via official Firebase Admin Auth SDK (firebase-admin/auth)
   try {
-    const decoded = await verifyFirebaseJwtWithNodeCrypto(idToken);
+    const decoded = await adminAuth.verifyIdToken(idToken);
     if (decoded && decoded.uid) {
+      const email = (decoded.email || '').toLowerCase();
+      const emailVerified = Boolean(decoded.email_verified);
       const isAdmin =
-        (decoded.email === 'thekarthikmn@gmail.com' && decoded.emailVerified) ||
+        (email === 'thekarthikmn@gmail.com' && emailVerified) ||
         Boolean(dbState.admins[decoded.uid]) ||
         dbState.users[decoded.uid]?.role === 'admin';
       const verified: VerifiedAuthUser = {
         uid: decoded.uid,
-        email: decoded.email,
-        emailVerified: decoded.emailVerified,
-        name: decoded.name || decoded.email.split('@')[0] || 'Customer',
+        email,
+        emailVerified,
+        name: decoded.name || email.split('@')[0] || 'Customer',
         isAdmin,
         idToken,
       };
@@ -819,24 +753,23 @@ app.get('/api/firebase/diagnostics', async (_req: Request, res: Response) => {
   let firestoreErrorDetails: string | null = null;
 
   try {
+    const listUsersResult = await adminAuth.listUsers(1);
+    if (listUsersResult) {
+      firebaseAuthConnected = true;
+    }
+  } catch {
+    firebaseAuthConnected = false;
+  }
+
+  try {
     if (hasExplicitServiceAccount && adminApp.options.credential) {
       const tokenObj = await adminApp.options.credential.getAccessToken();
-      const [authBatchRes, dbMetaRes] = await Promise.all([
-        fetch(
-          `https://identitytoolkit.googleapis.com/v1/projects/${firebaseConfig.projectId}/accounts:batchGet?maxResults=1`,
-          {
-            headers: { Authorization: `Bearer ${tokenObj.access_token}` },
-          }
-        ),
-        fetch(
-          `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)`,
-          {
-            headers: { Authorization: `Bearer ${tokenObj.access_token}` },
-          }
-        ),
-      ]);
-
-      firebaseAuthConnected = authBatchRes.ok;
+      const dbMetaRes = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)`,
+        {
+          headers: { Authorization: `Bearer ${tokenObj.access_token}` },
+        }
+      );
 
       if (dbMetaRes.ok) {
         const dbMeta = (await dbMetaRes.json()) as {
