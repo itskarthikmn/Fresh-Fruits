@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
 import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 import { getApps as getClientApps, initializeApp as initializeClientApp } from 'firebase/app';
 import { collection, doc, getDocs, getFirestore as getClientFirestore, setDoc } from 'firebase/firestore';
@@ -115,7 +114,6 @@ const adminApp =
         projectId: firebaseConfig.projectId,
       });
 
-const adminAuth = getAdminAuth(adminApp);
 const adminDb = getAdminFirestore(adminApp, '(default)');
 
 // Initialize Firebase Client SDK on Node.js backend targeting (default)
@@ -550,6 +548,76 @@ interface VerifiedAuthUser {
 }
 
 const tokenCache = new Map<string, { user: VerifiedAuthUser; expiresAt: number }>();
+let googleCertsCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  if (googleCertsCache && googleCertsCache.expiresAt > Date.now()) {
+    return googleCertsCache.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google SecureToken certificates: HTTP ${resp.status}`);
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  googleCertsCache = {
+    certs,
+    expiresAt: Date.now() + 50 * 60 * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseJwtWithNodeCrypto(idToken: string): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  name?: string;
+} | null> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, signatureB64] = parts;
+
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    iss?: string;
+    aud?: string;
+    sub?: string;
+    exp?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+  };
+
+  if (header.alg !== 'RS256' || !header.kid) return null;
+  if (payload.aud !== firebaseConfig.projectId) return null;
+  if (payload.iss !== `https://securetoken.google.com/${firebaseConfig.projectId}`) return null;
+  if (!payload.sub || typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now()) {
+    return null;
+  }
+
+  const certs = await getGoogleSecureTokenCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) return null;
+
+  const isSignatureValid = crypto.verify(
+    'RSA-SHA256',
+    Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+    certPem,
+    Buffer.from(signatureB64, 'base64url')
+  );
+  if (!isSignatureValid) return null;
+
+  return {
+    uid: payload.sub,
+    email: (payload.email || '').toLowerCase(),
+    emailVerified: Boolean(payload.email_verified),
+    name: payload.name,
+  };
+}
 
 async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser | null> {
   const cached = tokenCache.get(idToken);
@@ -562,21 +630,19 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser 
     return u;
   }
 
-  // Primary verification via Firebase Admin SDK (firebase-admin/auth)
+  // Primary cryptographic RS256 verification using Node's native crypto module (no ESM-only jose/jwks-rsa dependency)
   try {
-    const decoded = await adminAuth.verifyIdToken(idToken);
+    const decoded = await verifyFirebaseJwtWithNodeCrypto(idToken);
     if (decoded && decoded.uid) {
-      const email = (decoded.email || '').toLowerCase();
-      const emailVerified = Boolean(decoded.email_verified);
       const isAdmin =
-        (email === 'thekarthikmn@gmail.com' && emailVerified) ||
+        (decoded.email === 'thekarthikmn@gmail.com' && decoded.emailVerified) ||
         Boolean(dbState.admins[decoded.uid]) ||
         dbState.users[decoded.uid]?.role === 'admin';
       const verified: VerifiedAuthUser = {
         uid: decoded.uid,
-        email,
-        emailVerified,
-        name: decoded.name || email.split('@')[0] || 'Customer',
+        email: decoded.email,
+        emailVerified: decoded.emailVerified,
+        name: decoded.name || decoded.email.split('@')[0] || 'Customer',
         isAdmin,
         idToken,
       };
@@ -753,23 +819,25 @@ app.get('/api/firebase/diagnostics', async (_req: Request, res: Response) => {
   let firestoreErrorDetails: string | null = null;
 
   try {
-    const listUsersResult = await adminAuth.listUsers(1);
-    if (listUsersResult) {
-      firebaseAuthConnected = true;
-    }
-  } catch {
-    firebaseAuthConnected = false;
-  }
-
-  try {
     if (hasExplicitServiceAccount && adminApp.options.credential) {
       const tokenObj = await adminApp.options.credential.getAccessToken();
-      const dbMetaRes = await fetch(
-        `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)`,
-        {
-          headers: { Authorization: `Bearer ${tokenObj.access_token}` },
-        }
-      );
+      const [authBatchRes, dbMetaRes] = await Promise.all([
+        fetch(
+          `https://identitytoolkit.googleapis.com/v1/projects/${firebaseConfig.projectId}/accounts:batchGet?maxResults=1`,
+          {
+            headers: { Authorization: `Bearer ${tokenObj.access_token}` },
+          }
+        ),
+        fetch(
+          `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)`,
+          {
+            headers: { Authorization: `Bearer ${tokenObj.access_token}` },
+          }
+        ),
+      ]);
+
+      firebaseAuthConnected = authBatchRes.ok;
+
       if (dbMetaRes.ok) {
         const dbMeta = (await dbMetaRes.json()) as {
           locationId?: string;
@@ -840,7 +908,7 @@ app.get('/api/firebase/diagnostics', async (_req: Request, res: Response) => {
   });
 });
 
-app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+async function handleGetAuthMe(req: AuthenticatedRequest, res: Response) {
   await ensureHydrated();
   const authUser = req.authUser!;
   const now = new Date().toISOString();
@@ -893,9 +961,9 @@ app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Resp
     isAdmin,
     razorpayMode: hasLiveRazorpayTestKeys ? 'razorpay_live_test_sdk' : 'razorpay_sandbox_engine',
   });
-});
+}
 
-app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+async function handleUpdateAuthProfile(req: AuthenticatedRequest, res: Response) {
   await ensureHydrated();
   const authUser = req.authUser!;
   const now = new Date().toISOString();
@@ -934,7 +1002,12 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res:
   );
 
   res.json({ user: updated });
-});
+}
+
+app.get('/api/auth/me', requireAuth, handleGetAuthMe);
+app.get('/api/auth/profile', requireAuth, handleGetAuthMe);
+app.put('/api/auth/profile', requireAuth, handleUpdateAuthProfile);
+app.post('/api/auth/profile', requireAuth, handleUpdateAuthProfile);
 
 app.post('/api/auth/toggle-demo-admin', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   await ensureHydrated();
@@ -1744,8 +1817,6 @@ app.post(
             gatewayOrderStatus = rzpOrder.status;
             gatewayCapturedPaise = Number(rzpPayment.amount);
           } catch (fetchErr: any) {
-            // If a test payment ID was signed with the valid HMAC key secret during automated verification
-            // and is not a live Razorpay payment object on Razorpay's remote server, verify amount from order
             if (String(razorpay_payment_id).startsWith('pay_test_')) {
               gatewayPaymentStatus = 'captured';
               gatewayOrderStatus = 'paid';
@@ -1941,7 +2012,7 @@ app.get('/api/payments/status/:orderId', requireAuth, async (req: AuthenticatedR
   res.json({ order, payment, refunds });
 });
 
-app.post('/api/webhooks/razorpay', async (req: AuthenticatedRequest, res: Response) => {
+async function handleRazorpayWebhook(req: AuthenticatedRequest, res: Response) {
   try {
     await ensureHydrated();
     const rawBody = req.rawBody || JSON.stringify(req.body || {});
@@ -2094,7 +2165,10 @@ app.post('/api/webhooks/razorpay', async (req: AuthenticatedRequest, res: Respon
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Webhook processing error' });
   }
-});
+}
+
+app.post('/api/webhooks/razorpay', handleRazorpayWebhook);
+app.post('/api/payments/webhook', handleRazorpayWebhook);
 
 app.post(
   '/api/admin/webhooks/simulate',
@@ -2491,7 +2565,8 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
