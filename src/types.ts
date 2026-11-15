@@ -122,6 +122,8 @@ export interface Order {
   updatedAt: string;
   /** Server-managed fields (written only by the backend via the Admin SDK). */
   paymentRecordId?: string;
+  /** Public Razorpay key id the razorpayOrderId was created with (identifies account + mode). */
+  razorpayKeyId?: string;
   razorpayPaymentId?: string;
   paidAt?: string;
   stockDeducted?: boolean;

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { DocumentReference, Firestore, Transaction } from 'firebase-admin/firestore';
 import type { Order, PaymentRecord, Product } from '../src/types.ts';
 import { CURRENCY } from './config.ts';
@@ -30,6 +31,69 @@ async function findPaymentRef(
     db.collection('payments').where('localOrderId', '==', order.orderId).limit(1)
   );
   return snap.empty ? null : snap.docs[0].ref;
+}
+
+/** Subset of a Razorpay order entity (GET /v1/orders/:id). */
+export interface GatewayOrder {
+  id: string;
+  amount: number;
+  currency: string;
+  status: string;
+}
+
+/**
+ * Decides whether a stored, unpaid local order may hand its existing Razorpay order id to Checkout.
+ * Reuse is only safe when the id was created by the SAME key (same account and mode) and Razorpay
+ * confirms that order still exists unpaid for the same amount. Anything else — orders created with
+ * Test keys or by the removed sandbox, or missing on this account — must get a fresh Razorpay order,
+ * otherwise Checkout fails with "The id provided does not exist".
+ */
+export function reusableGatewayOrderReason(
+  candidate: Pick<Order, 'razorpayOrderId' | 'razorpayKeyId'>,
+  currentKeyId: string,
+  expectedPaise: number,
+  gatewayOrder: GatewayOrder | null
+): string | null {
+  if (!candidate.razorpayOrderId) return 'no_razorpay_order_id';
+  if (!candidate.razorpayKeyId) return 'created_by_unknown_key';
+  if (candidate.razorpayKeyId !== currentKeyId) return 'created_by_different_key';
+  if (!gatewayOrder) return 'not_found_on_gateway';
+  if (gatewayOrder.id !== candidate.razorpayOrderId) return 'gateway_id_mismatch';
+  if (gatewayOrder.status === 'paid') return 'gateway_order_already_paid';
+  if (gatewayOrder.status !== 'created' && gatewayOrder.status !== 'attempted') {
+    return `gateway_status_${gatewayOrder.status}`;
+  }
+  if (Number(gatewayOrder.amount) !== expectedPaise) return 'gateway_amount_mismatch';
+  if (gatewayOrder.currency !== CURRENCY) return 'gateway_currency_mismatch';
+  return null; // reusable
+}
+
+/** Firestore id of the checkout session for one customer + exact cart + amount (server-derived). */
+export function checkoutSessionId(
+  customerUid: string,
+  items: Array<Pick<Order['items'][number], 'productId' | 'quantity' | 'unitPrice'>>,
+  amountInPaise: number
+): string {
+  const cartSignature = items
+    .map((l) => `${l.productId}:${l.quantity}:${l.unitPrice}`)
+    .sort()
+    .join('|');
+  return crypto.createHash('sha256').update(`${customerUid}|${cartSignature}|${amountInPaise}`).digest('hex');
+}
+
+/**
+ * Classifies a failed Razorpay order lookup (GET /v1/orders/:id):
+ *  - 'not_found':   Razorpay answered 400/404 for this id (e.g. "The id provided does not exist").
+ *                   The stored id is unusable on this account -> safe to create a fresh order.
+ *  - 'auth':        401/403 -> credentials problem. Creating another order would fail too; report it.
+ *  - 'unavailable': network error, timeout, 429 or 5xx -> state unknown. Do NOT create another
+ *                   order (the stored one may still be valid); fail and let the customer retry.
+ */
+export function classifyGatewayLookupError(err: any): 'not_found' | 'auth' | 'unavailable' {
+  const status = Number(err?.statusCode ?? err?.status ?? 0);
+  if (status === 400 || status === 404) return 'not_found';
+  if (status === 401 || status === 403) return 'auth';
+  return 'unavailable';
 }
 
 /** Throws unless a gateway payment really belongs to this order, in INR, for the exact amount. */

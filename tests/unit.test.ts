@@ -79,3 +79,34 @@ test('legacy image references are detected for migration', () => {
   assert.equal(isLegacyImageUrl(''), true);
   assert.equal(isLegacyImageUrl('/images/products/kiwi.jpg'), false);
 });
+
+test('stored Razorpay order is reused only when same key and still payable on the gateway', async () => {
+  const { reusableGatewayOrderReason } = await import('../server/payments.ts');
+  const live = 'rzp_live_ABC123';
+  const gw = { id: 'order_L1', amount: 21000, currency: 'INR', status: 'created' };
+  const stored = { razorpayOrderId: 'order_L1', razorpayKeyId: live };
+  assert.equal(reusableGatewayOrderReason(stored, live, 21000, gw), null);
+  assert.equal(reusableGatewayOrderReason(stored, live, 21000, { ...gw, status: 'attempted' }), null);
+  // Orders from before key tracking (Test mode / removed sandbox) are never reused.
+  assert.equal(reusableGatewayOrderReason({ razorpayOrderId: 'order_T1' }, live, 21000, null), 'created_by_unknown_key');
+  assert.equal(reusableGatewayOrderReason({ razorpayOrderId: 'order_test_ab12' }, live, 21000, gw), 'created_by_unknown_key');
+  assert.equal(reusableGatewayOrderReason({ ...stored, razorpayKeyId: 'rzp_test_XYZ' }, live, 21000, gw), 'created_by_different_key');
+  assert.equal(reusableGatewayOrderReason(stored, live, 21000, null), 'not_found_on_gateway');
+  assert.equal(reusableGatewayOrderReason(stored, live, 21000, { ...gw, status: 'paid' }), 'gateway_order_already_paid');
+  assert.equal(reusableGatewayOrderReason(stored, live, 22000, gw), 'gateway_amount_mismatch');
+  assert.equal(reusableGatewayOrderReason(stored, live, 21000, { ...gw, id: 'order_X' }), 'gateway_id_mismatch');
+});
+
+test('Razorpay lookup errors: only 400/404 allow a fresh order; auth/network/5xx fail safely', async () => {
+  const { classifyGatewayLookupError } = await import('../server/payments.ts');
+  const rz = (statusCode: number) => ({ statusCode, error: { code: 'X', description: 'y' } });
+  assert.equal(classifyGatewayLookupError(rz(400)), 'not_found');
+  assert.equal(classifyGatewayLookupError(rz(404)), 'not_found');
+  assert.equal(classifyGatewayLookupError(rz(401)), 'auth');
+  assert.equal(classifyGatewayLookupError(rz(403)), 'auth');
+  assert.equal(classifyGatewayLookupError(rz(429)), 'unavailable');
+  assert.equal(classifyGatewayLookupError(rz(500)), 'unavailable');
+  assert.equal(classifyGatewayLookupError(rz(503)), 'unavailable');
+  assert.equal(classifyGatewayLookupError(Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' })), 'unavailable');
+  assert.equal(classifyGatewayLookupError(undefined), 'unavailable');
+});

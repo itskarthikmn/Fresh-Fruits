@@ -24,8 +24,12 @@ import { asyncHandler, HttpError, ID_PATTERN, rateLimit, requireString } from '.
 import {
   assertGatewayPaymentMatchesOrder,
   markOrderPaid,
+  checkoutSessionId,
+  classifyGatewayLookupError,
   markPaymentFailed,
+  reusableGatewayOrderReason,
   settleWithGateway,
+  type GatewayOrder,
   type GatewayPayment,
 } from './payments.ts';
 import { calculateServerPricing, toPaise } from './pricing.ts';
@@ -78,6 +82,8 @@ const ALLOWED_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
 const MAX_CART_LINES = 50;
 const MAX_LINE_QUANTITY = 100;
 const REUSABLE_PAYMENT_STATES = new Set(['PENDING', 'FAILED']);
+/** Max time one request may hold a checkout session (function maxDuration is 30s). */
+const CHECKOUT_LEASE_MS = 45_000;
 
 function newId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto
@@ -674,6 +680,7 @@ const handleCreateCheckoutOrder = asyncHandler<AuthedRequest>(async (req, res) =
   const body = req.body || {};
   const db = getDb();
   const { client: razorpay, keyId } = getRazorpayClient();
+  const keyMode = getRazorpayStatus().mode; // 'live' | 'test' — safe to log, never the key itself
 
   const items = parseCartItems(body.items);
   const { customerDetails, deliveryAddress } = parseCheckoutContact(body);
@@ -721,137 +728,246 @@ const handleCreateCheckoutOrder = asyncHandler<AuthedRequest>(async (req, res) =
   }));
   const now = new Date().toISOString();
 
-  // Idempotency: the same customer submitting the same cart again (double click, retry, page
-  // refresh) reuses the still-unpaid order and its Razorpay order instead of creating duplicates.
-  const rawKey = sanitizeText(body.idempotencyKey, 200);
-  const sessionRef = rawKey
-    ? db
-        .collection('checkoutSessions')
-        .doc(crypto.createHash('sha256').update(`${user.uid}:${rawKey}`).digest('hex'))
-    : null;
+  // Idempotency + concurrency. One checkout session per customer + exact cart + amount, keyed on
+  // the server (independent of client input). A short lease taken in a Firestore transaction means
+  // only one request at a time may create a Razorpay order for that session; concurrent duplicates
+  // (double clicks, parallel tabs) get 409 CHECKOUT_IN_PROGRESS instead of a second order.
+  const sessionRef = db.collection('checkoutSessions').doc(checkoutSessionId(user.uid, orderItems, amountInPaise));
+  const leaseId = crypto.randomBytes(8).toString('hex');
 
-  const candidateIds = new Set<string>();
-  const explicitExisting = sanitizeText(body.existingOrderId, 128);
-  if (explicitExisting && ID_PATTERN.test(explicitExisting)) candidateIds.add(explicitExisting);
-  if (sessionRef) {
-    const sessionSnap = await sessionRef.get();
-    const mapped = sessionSnap.exists ? String(sessionSnap.data()?.orderId || '') : '';
-    if (mapped) candidateIds.add(mapped);
-  }
-
-  for (const candidateId of candidateIds) {
-    const snap = await db.collection('orders').doc(candidateId).get();
-    if (!snap.exists) continue;
-    const candidate = snap.data() as Order;
-    if (
-      candidate.customerId === user.uid &&
-      REUSABLE_PAYMENT_STATES.has(candidate.paymentStatus) &&
-      candidate.razorpayOrderId &&
-      toPaise(candidate.totalAmount) === amountInPaise &&
-      sameLineItems(candidate.items, orderItems)
-    ) {
-      const refreshed: Order = { ...candidate, customerDetails, deliveryAddress, updatedAt: now };
-      await snap.ref.set({ customerDetails, deliveryAddress, updatedAt: now }, { merge: true });
-      const payment = await loadPaymentForOrder(candidate);
-      res.status(200).json({
-        order: refreshed,
-        payment,
-        razorpayOrder: { id: candidate.razorpayOrderId, amount: amountInPaise, currency: CURRENCY, keyId },
-        priceChangedWarnings,
-        reusedExistingOrder: true,
-      });
-      return;
+  const session = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(sessionRef);
+    const data = snap.exists ? (snap.data() as { orderId?: string; leaseId?: string; leaseUntil?: number }) : {};
+    if (data.leaseId && Number(data.leaseUntil || 0) > Date.now()) {
+      throw new HttpError(
+        409,
+        'CHECKOUT_IN_PROGRESS',
+        'Your payment is already being prepared. Please wait a few seconds and try again.'
+      );
     }
-  }
-
-  const orderId = newId('ORD');
-  const paymentRecordId = newId('PAY');
-
-  let razorpayOrderId: string;
-  try {
-    const rzpOrder = await razorpay.orders.create({
-      amount: amountInPaise,
-      currency: CURRENCY,
-      receipt: orderId,
-      notes: { localOrderId: orderId, customerId: user.uid },
-    });
-    razorpayOrderId = String(rzpOrder.id);
-  } catch (err: any) {
-    console.error('[checkout] Razorpay order creation failed:', err?.error?.description || err?.message || err);
-    const authFailure = err?.statusCode === 401;
-    throw new HttpError(
-      502,
-      authFailure ? 'PAYMENT_GATEWAY_AUTH_FAILED' : 'PAYMENT_GATEWAY_ERROR',
-      authFailure
-        ? 'Payment gateway rejected the server credentials. Please contact support.'
-        : 'Could not start the payment with Razorpay. Please try again.'
-    );
-  }
-
-  const order: Order = {
-    orderId,
-    customerId: user.uid,
-    customerDetails,
-    deliveryAddress,
-    items: orderItems,
-    ...pricing,
-    currency: CURRENCY,
-    razorpayOrderId,
-    paymentStatus: 'PENDING',
-    orderStatus: 'Pending Payment',
-    paymentRecordId,
-    stockDeducted: false,
-    createdAt: now,
-    updatedAt: now,
-  };
-  const payment: PaymentRecord = {
-    paymentId: paymentRecordId,
-    localOrderId: orderId,
-    customerId: user.uid,
-    razorpayOrderId,
-    razorpayPaymentId: '',
-    amount: pricing.totalAmount,
-    amountInPaise,
-    currency: CURRENCY,
-    status: 'CREATED',
-    signatureVerified: false,
-    capturedAt: '',
-    createdAt: now,
-  };
-
-  const batch = db.batch();
-  batch.create(db.collection('orders').doc(orderId), order);
-  batch.create(db.collection('payments').doc(paymentRecordId), payment);
-  if (sessionRef) {
-    batch.set(sessionRef, { orderId, customerId: user.uid, updatedAt: now });
-  }
-  if (body.saveToProfile !== false) {
-    batch.set(
-      db.collection('users').doc(user.uid),
-      {
-        uid: user.uid,
-        email: user.email,
-        name: customerDetails.fullName,
-        phone: customerDetails.phone,
-        address: deliveryAddress.address,
-        city: deliveryAddress.city,
-        state: deliveryAddress.state,
-        pinCode: deliveryAddress.pinCode,
-        role: user.isAdmin ? 'admin' : 'customer',
-        updatedAt: now,
-      },
+    tx.set(
+      sessionRef,
+      { customerId: user.uid, leaseId, leaseUntil: Date.now() + CHECKOUT_LEASE_MS, updatedAt: now },
       { merge: true }
     );
-  }
-  await batch.commit();
-
-  res.status(201).json({
-    order,
-    payment,
-    razorpayOrder: { id: razorpayOrderId, amount: amountInPaise, currency: CURRENCY, keyId },
-    priceChangedWarnings,
-    reusedExistingOrder: false,
+    return data;
   });
+
+  try {
+    const result = await createOrReuseCheckoutOrder(session.orderId);
+    res.status(result.status).json(result.body);
+  } finally {
+    // Release only our own lease (it may have expired and been taken by another request).
+    await db
+      .runTransaction(async (tx) => {
+        const snap = await tx.get(sessionRef);
+        if (snap.data()?.leaseId === leaseId) {
+          tx.set(sessionRef, { leaseId: FieldValue.delete(), leaseUntil: 0 }, { merge: true });
+        }
+      })
+      .catch((err) => console.warn('[checkout] lease release failed', { message: err?.message }));
+  }
+
+  async function createOrReuseCheckoutOrder(sessionOrderId?: string) {
+    const candidateIds = new Set<string>();
+    const explicitExisting = sanitizeText(body.existingOrderId, 128);
+    if (explicitExisting && ID_PATTERN.test(explicitExisting)) candidateIds.add(explicitExisting);
+    if (sessionOrderId && ID_PATTERN.test(sessionOrderId)) candidateIds.add(sessionOrderId);
+
+    for (const candidateId of candidateIds) {
+      const snap = await db.collection('orders').doc(candidateId).get();
+      if (!snap.exists) continue;
+      const candidate = snap.data() as Order;
+      if (
+        candidate.customerId !== user.uid ||
+        !REUSABLE_PAYMENT_STATES.has(candidate.paymentStatus) ||
+        !candidate.razorpayOrderId ||
+        toPaise(candidate.totalAmount) !== amountInPaise ||
+        !sameLineItems(candidate.items, orderItems)
+      ) {
+        continue;
+      }
+
+      // Only reuse a Razorpay order that exists on the CURRENT account/mode and is still payable.
+      let gatewayOrder: GatewayOrder | null = null;
+      if (candidate.razorpayKeyId === keyId) {
+        try {
+          gatewayOrder = (await razorpay.orders.fetch(candidate.razorpayOrderId)) as unknown as GatewayOrder;
+        } catch (err: any) {
+          const kind = classifyGatewayLookupError(err);
+          console.warn('[checkout] stored Razorpay order lookup failed', {
+            localOrderId: candidate.orderId,
+            razorpayOrderId: candidate.razorpayOrderId,
+            keyMode,
+            classification: kind,
+            statusCode: err?.statusCode,
+            code: err?.error?.code,
+            description: err?.error?.description,
+          });
+          if (kind === 'auth') {
+            throw new HttpError(
+              502,
+              'PAYMENT_GATEWAY_AUTH_FAILED',
+              'Payment gateway rejected the server credentials. Please contact support.',
+              { stage: 'verify_existing_order' }
+            );
+          }
+          if (kind === 'unavailable') {
+            // State unknown: do not create a second order. The customer can safely retry.
+            throw new HttpError(
+              503,
+              'PAYMENT_GATEWAY_UNAVAILABLE',
+              'Razorpay is temporarily unreachable. Please try again in a moment.',
+              { stage: 'verify_existing_order' }
+            );
+          }
+          // 'not_found': fall through -> not reusable -> fresh order below.
+        }
+      }
+
+      const rejectReason = reusableGatewayOrderReason(candidate, keyId, amountInPaise, gatewayOrder);
+      if (rejectReason) {
+        console.info('[checkout] not reusing stored Razorpay order; creating a new one', {
+          localOrderId: candidate.orderId,
+          razorpayOrderId: candidate.razorpayOrderId,
+          keyMode,
+          reason: rejectReason,
+        });
+        continue;
+      }
+      console.info('[checkout] reusing Razorpay order', {
+        localOrderId: candidate.orderId,
+        razorpayOrderId: candidate.razorpayOrderId,
+        keyMode,
+      });
+      const refreshed: Order = { ...candidate, customerDetails, deliveryAddress, updatedAt: now };
+      await snap.ref.set({ customerDetails, deliveryAddress, updatedAt: now }, { merge: true });
+      await sessionRef.set({ orderId: candidate.orderId, updatedAt: now }, { merge: true });
+      return {
+        status: 200,
+        body: {
+          order: refreshed,
+          payment: await loadPaymentForOrder(candidate),
+          razorpayOrder: { id: candidate.razorpayOrderId, amount: amountInPaise, currency: CURRENCY, keyId },
+          priceChangedWarnings,
+          reusedExistingOrder: true,
+        },
+      };
+    }
+
+    const orderId = newId('ORD');
+    const paymentRecordId = newId('PAY');
+
+    let razorpayOrderId: string;
+    try {
+      const rzpOrder = await razorpay.orders.create({
+        amount: amountInPaise,
+        currency: CURRENCY,
+        receipt: orderId,
+        notes: { localOrderId: orderId, customerId: user.uid },
+      });
+      razorpayOrderId = String(rzpOrder.id);
+      console.info('[checkout] Razorpay order created', {
+        localOrderId: orderId,
+        razorpayOrderId,
+        keyMode,
+        amountInPaise,
+        status: rzpOrder.status,
+      });
+    } catch (err: any) {
+      const kind = classifyGatewayLookupError(err);
+      console.error('[checkout] Razorpay order creation failed', {
+        localOrderId: orderId,
+        keyMode,
+        amountInPaise,
+        classification: kind,
+        statusCode: err?.statusCode,
+        code: err?.error?.code,
+        description: err?.error?.description || err?.message,
+      });
+      if (kind === 'auth') {
+        throw new HttpError(
+          502,
+          'PAYMENT_GATEWAY_AUTH_FAILED',
+          'Payment gateway rejected the server credentials. Please contact support.',
+          { stage: 'create_order' }
+        );
+      }
+      throw new HttpError(
+        502,
+        'PAYMENT_GATEWAY_ERROR',
+        'Could not start the payment with Razorpay. Please try again.',
+        { stage: 'create_order' }
+      );
+    }
+
+    const order: Order = {
+      orderId,
+      customerId: user.uid,
+      customerDetails,
+      deliveryAddress,
+      items: orderItems,
+      ...pricing,
+      currency: CURRENCY,
+      razorpayOrderId,
+      razorpayKeyId: keyId,
+      paymentStatus: 'PENDING',
+      orderStatus: 'Pending Payment',
+      paymentRecordId,
+      stockDeducted: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const payment: PaymentRecord = {
+      paymentId: paymentRecordId,
+      localOrderId: orderId,
+      customerId: user.uid,
+      razorpayOrderId,
+      razorpayPaymentId: '',
+      amount: pricing.totalAmount,
+      amountInPaise,
+      currency: CURRENCY,
+      status: 'CREATED',
+      signatureVerified: false,
+      capturedAt: '',
+      createdAt: now,
+    };
+
+    const batch = db.batch();
+    batch.create(db.collection('orders').doc(orderId), order);
+    batch.create(db.collection('payments').doc(paymentRecordId), payment);
+    batch.set(sessionRef, { orderId, customerId: user.uid, updatedAt: now }, { merge: true });
+    if (body.saveToProfile !== false) {
+      batch.set(
+        db.collection('users').doc(user.uid),
+        {
+          uid: user.uid,
+          email: user.email,
+          name: customerDetails.fullName,
+          phone: customerDetails.phone,
+          address: deliveryAddress.address,
+          city: deliveryAddress.city,
+          state: deliveryAddress.state,
+          pinCode: deliveryAddress.pinCode,
+          role: user.isAdmin ? 'admin' : 'customer',
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+
+    return {
+      status: 201,
+      body: {
+        order,
+        payment,
+        razorpayOrder: { id: razorpayOrderId, amount: amountInPaise, currency: CURRENCY, keyId },
+        priceChangedWarnings,
+        reusedExistingOrder: false,
+      },
+    };
+  }
 });
 
 app.post('/api/payments/create-order', rateLimit(20, 60_000), requireAuth, handleCreateCheckoutOrder);

@@ -398,6 +398,17 @@ export const CheckoutPage: React.FC = () => {
       };
       const rzp = new window.Razorpay(options);
       rzp.on('payment.failed', (failureResp: any) => {
+        // Non-sensitive diagnostics only (no key, no card data).
+        console.warn('[checkout] Razorpay payment failed', {
+          localOrderId: orderResp.order.orderId,
+          razorpayOrderId: orderResp.razorpayOrder.id,
+          keyMode: String(orderResp.razorpayOrder.keyId).startsWith('rzp_live_') ? 'live' : 'test',
+          reusedExistingOrder: Boolean(orderResp.reusedExistingOrder),
+          code: failureResp?.error?.code,
+          step: failureResp?.error?.step,
+          reason: failureResp?.error?.reason,
+          source: failureResp?.error?.source,
+        });
         setProcessing(false);
         submitLockRef.current = false;
         const reason =

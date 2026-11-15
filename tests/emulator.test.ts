@@ -195,6 +195,147 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
     assert.equal(verify.status, 503);
   });
 
+  test('regression: unpaid order with a Razorpay id from another key/mode is NOT handed to Checkout', async () => {
+    // Production bug: create-order returned 200 (reuse) with a stored Test/sandbox order id while
+    // Checkout used the Live key -> Razorpay "The id provided does not exist".
+    const now = new Date().toISOString();
+    await db.collection('orders').doc('ORD-STALE').set({
+      orderId: 'ORD-STALE', customerId: uids.alice,
+      customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+      deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025', instructions: '' },
+      items: [{ productId: 'kiwi', name: 'Kiwi', unit: '500g', unitPrice: 180, quantity: 1, lineTotal: 180, imageUrl: '' }],
+      subtotal: 180, deliveryFee: 30, discount: 0, totalAmount: 210, currency: 'INR',
+      razorpayOrderId: 'order_test_0123456789abcdef', paymentStatus: 'PENDING', orderStatus: 'Pending Payment',
+      createdAt: now, updatedAt: now,
+    });
+    // Live-format but invalid credentials: a fresh order attempt reaches the real Razorpay API and is
+    // rejected (401) -> 502. Before the fix this returned 200 with the stale id without calling Razorpay.
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_RegressionFake01';
+    process.env.RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+    try {
+      const res = await srv.request('POST', '/api/payments/create-order', {
+        token: tokens.alice,
+        json: {
+          items: [{ productId: 'kiwi', quantity: 1 }],
+          customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+          deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025' },
+          existingOrderId: 'ORD-STALE',
+        },
+      });
+      assert.notEqual(res.status, 200, 'stale Razorpay order id must not be reused');
+      assert.notEqual(res.data?.razorpayOrder?.id, 'order_test_0123456789abcdef');
+      assert.equal(res.status, 502);
+      assert.equal(res.data.code, 'PAYMENT_GATEWAY_AUTH_FAILED');
+      assert.equal(res.data.stage, 'create_order', 'stale order skipped without a lookup, then fresh create attempted');
+    } finally {
+      delete process.env.RAZORPAY_KEY_ID;
+      delete process.env.RAZORPAY_KEY_SECRET;
+    }
+  });
+
+  test('lookup auth failure on a same-key stored order fails safely and creates no new order', async () => {
+    const now = new Date().toISOString();
+    const fakeKey = 'rzp_live_RegressionFake02';
+    await db.collection('orders').doc('ORD-SAMEKEY').set({
+      orderId: 'ORD-SAMEKEY', customerId: uids.alice,
+      customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+      deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025', instructions: '' },
+      items: [{ productId: 'pomegranate', name: 'Pomegranate', unit: 'kg', unitPrice: 160, quantity: 1, lineTotal: 160, imageUrl: '' }],
+      subtotal: 160, deliveryFee: 30, discount: 0, totalAmount: 190, currency: 'INR',
+      razorpayOrderId: 'order_SameKeyStored01', razorpayKeyId: fakeKey,
+      paymentStatus: 'PENDING', orderStatus: 'Pending Payment', createdAt: now, updatedAt: now,
+    });
+    const countOrders = async () => (await db.collection('orders').where('customerId', '==', uids.alice).get()).size;
+    const before = await countOrders();
+    process.env.RAZORPAY_KEY_ID = fakeKey;
+    process.env.RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+    try {
+      const res = await srv.request('POST', '/api/payments/create-order', {
+        token: tokens.alice,
+        json: {
+          items: [{ productId: 'pomegranate', quantity: 1 }],
+          customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+          deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025' },
+          existingOrderId: 'ORD-SAMEKEY',
+        },
+      });
+      // Real Razorpay answers 401 for the lookup -> must stop, not fall through to creating an order.
+      assert.equal(res.status, 502);
+      assert.equal(res.data.code, 'PAYMENT_GATEWAY_AUTH_FAILED');
+      assert.equal(res.data.stage, 'verify_existing_order');
+      assert.equal(await countOrders(), before, 'no new order may be created');
+    } finally {
+      delete process.env.RAZORPAY_KEY_ID;
+      delete process.env.RAZORPAY_KEY_SECRET;
+    }
+  });
+
+  test('active checkout lease: concurrent requests for the same cart are all rejected, none reach Razorpay', async () => {
+    const { checkoutSessionId } = await import('../server/payments.ts');
+    const price = (await db.collection('products').doc('watermelon').get()).data()!.price as number;
+    const subtotal = price * 2;
+    const total = subtotal + (subtotal >= 500 ? 0 : 30);
+    const sessionId = checkoutSessionId(uids.alice, [{ productId: 'watermelon', quantity: 2, unitPrice: price }], total * 100);
+    const sessionRef = db.collection('checkoutSessions').doc(sessionId);
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_RegressionFake03';
+    process.env.RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+    const payload = {
+      items: [{ productId: 'watermelon', quantity: 2 }],
+      customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+      deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025' },
+    };
+    try {
+      // Another request currently holds the lease (e.g. it is waiting on Razorpay).
+      await sessionRef.set({ customerId: uids.alice, leaseId: 'held-by-other-request', leaseUntil: Date.now() + 60_000 });
+      const blocked = await Promise.all(
+        [1, 2, 3, 4, 5].map(() => srv.request('POST', '/api/payments/create-order', { token: tokens.alice, json: payload }))
+      );
+      for (const r of blocked) {
+        assert.equal(r.status, 409);
+        assert.equal(r.data.code, 'CHECKOUT_IN_PROGRESS');
+      }
+      // Rejected requests must not steal or clear the other request's lease.
+      assert.equal((await sessionRef.get()).data()!.leaseId, 'held-by-other-request');
+
+      // An expired lease (crashed request) does not block forever.
+      await sessionRef.set({ leaseUntil: Date.now() - 1 }, { merge: true });
+      const after = await srv.request('POST', '/api/payments/create-order', { token: tokens.alice, json: payload });
+      assert.equal(after.status, 502);
+      assert.equal(after.data.stage, 'create_order');
+      // Our lease is released after the request finishes.
+      assert.equal((await sessionRef.get()).data()!.leaseId, undefined);
+    } finally {
+      delete process.env.RAZORPAY_KEY_ID;
+      delete process.env.RAZORPAY_KEY_SECRET;
+    }
+  });
+
+  test('burst of simultaneous checkouts is serialised by the lease', async () => {
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_RegressionFake04';
+    process.env.RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+    const payload = {
+      items: [{ productId: 'robusta-bananas', quantity: 3 }],
+      customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+      deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025' },
+    };
+    try {
+      const results = await Promise.all(
+        [1, 2, 3, 4, 5].map(() => srv.request('POST', '/api/payments/create-order', { token: tokens.alice, json: payload }))
+      );
+      const statuses = results.map((r) => `${r.status}:${r.data.code}`);
+      for (const r of results) {
+        assert.ok(
+          (r.status === 409 && r.data.code === 'CHECKOUT_IN_PROGRESS') || (r.status === 502 && r.data.stage === 'create_order'),
+          `unexpected response ${statuses}`
+        );
+      }
+      assert.ok(results.some((r) => r.status === 409), `lease never contended: ${statuses}`);
+    } finally {
+      delete process.env.RAZORPAY_KEY_ID;
+      delete process.env.RAZORPAY_KEY_SECRET;
+    }
+  });
+
   test('cart/calculate uses server prices, ignores client prices', async () => {
     const res = await srv.request('POST', '/api/cart/calculate', {
       json: { items: [{ productId: 'kashmir-apples', quantity: 2, clientUnitPrice: 1 }], couponCode: 'FRESH10' },
