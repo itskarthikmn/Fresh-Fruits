@@ -113,7 +113,7 @@ export const cartService = {
     }
 
     const subtotal = detailedItems.reduce((sum, entry) => sum + entry.lineTotal, 0);
-    const deliveryFee = subtotal > 0 ? (subtotal >= 500 ? 0 : 30) : 0;
+    const deliveryFee = 0; // Free delivery on all orders (must match server/pricing.ts).
     let discount = 0;
     const normalizedCode = couponCode.trim().toUpperCase();
     if (normalizedCode === 'FRESH10' && subtotal >= 300) {

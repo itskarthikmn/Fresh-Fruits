@@ -229,13 +229,6 @@ export const CartPage: React.FC = () => {
               </span>
             </div>
 
-            {cartSummary.subtotal < 500 && (
-              <p className="text-[11px] text-stone-500 bg-stone-50 p-2.5 rounded-xl border border-stone-200">
-                Add <span className="font-mono font-semibold">₹{500 - cartSummary.subtotal}</span>{' '}
-                more for FREE doorstep delivery.
-              </p>
-            )}
-
             <div className="pt-3 border-t border-stone-200 flex justify-between items-baseline">
               <span className="font-display font-bold text-base text-[#14281D]">Grand Total</span>
               <span className="font-mono font-bold text-2xl text-[#14281D] tabular-nums">

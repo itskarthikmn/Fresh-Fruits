@@ -186,7 +186,7 @@ export const ProductDetailsPage: React.FC = () => {
             </div>
             <div className="flex items-center gap-2">
               <Truck className="w-4 h-4 text-[#2D6A4F] shrink-0" />
-              <span>Free Delivery ₹500+</span>
+              <span>Free Delivery</span>
             </div>
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-[#2D6A4F] shrink-0" />

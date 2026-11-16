@@ -88,7 +88,7 @@ export const HomePage: React.FC = () => {
                     Morning Harvest Batch Verified
                   </p>
                   <p className="text-[11px] text-stone-600 mt-0.5">
-                    Free doorstep delivery on orders ₹500 and above · Code:{' '}
+                    Free doorstep delivery on every order · Code:{' '}
                     <span className="font-mono font-semibold text-[#E76F51]">FRESH10</span>
                   </p>
                 </div>

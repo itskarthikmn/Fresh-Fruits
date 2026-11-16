@@ -57,7 +57,7 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
 
   async function seedPendingOrder(orderId: string, customerUid: string, items: Array<[string, number, number]>) {
     const subtotal = items.reduce((s, [, price, qty]) => s + price * qty, 0);
-    const deliveryFee = subtotal >= 500 ? 0 : 30;
+    const deliveryFee = 0;
     const now = new Date().toISOString();
     const order = {
       orderId,
@@ -204,7 +204,7 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
       customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
       deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025', instructions: '' },
       items: [{ productId: 'kiwi', name: 'Kiwi', unit: '500g', unitPrice: 180, quantity: 1, lineTotal: 180, imageUrl: '' }],
-      subtotal: 180, deliveryFee: 30, discount: 0, totalAmount: 210, currency: 'INR',
+      subtotal: 180, deliveryFee: 0, discount: 0, totalAmount: 180, currency: 'INR',
       razorpayOrderId: 'order_test_0123456789abcdef', paymentStatus: 'PENDING', orderStatus: 'Pending Payment',
       createdAt: now, updatedAt: now,
     });
@@ -241,7 +241,7 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
       customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
       deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025', instructions: '' },
       items: [{ productId: 'pomegranate', name: 'Pomegranate', unit: 'kg', unitPrice: 160, quantity: 1, lineTotal: 160, imageUrl: '' }],
-      subtotal: 160, deliveryFee: 30, discount: 0, totalAmount: 190, currency: 'INR',
+      subtotal: 160, deliveryFee: 0, discount: 0, totalAmount: 160, currency: 'INR',
       razorpayOrderId: 'order_SameKeyStored01', razorpayKeyId: fakeKey,
       paymentStatus: 'PENDING', orderStatus: 'Pending Payment', createdAt: now, updatedAt: now,
     });
@@ -274,7 +274,7 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
     const { checkoutSessionId } = await import('../server/payments.ts');
     const price = (await db.collection('products').doc('watermelon').get()).data()!.price as number;
     const subtotal = price * 2;
-    const total = subtotal + (subtotal >= 500 ? 0 : 30);
+    const total = subtotal;
     const sessionId = checkoutSessionId(uids.alice, [{ productId: 'watermelon', quantity: 2, unitPrice: price }], total * 100);
     const sessionRef = db.collection('checkoutSessions').doc(sessionId);
     process.env.RAZORPAY_KEY_ID = 'rzp_live_RegressionFake03';
@@ -342,7 +342,8 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
     });
     assert.equal(res.status, 200);
     assert.equal(res.data.subtotal, 360);
-    assert.equal(res.data.totalAmount, 354);
+    assert.equal(res.data.totalAmount, 324);
+    assert.equal(res.data.deliveryFee, 0);
   });
 
   test('successful payment (signed webhook): order confirmed, stock deducted exactly once', async () => {

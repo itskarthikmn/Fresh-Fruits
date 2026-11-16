@@ -6,7 +6,7 @@ export function calculateServerPricing(
   couponCode?: string
 ) {
   const subtotal = items.reduce((sum, entry) => sum + entry.product.price * entry.quantity, 0);
-  const deliveryFee = subtotal > 0 ? (subtotal >= 500 ? 0 : 30) : 0;
+  const deliveryFee = 0; // Free delivery on all orders.
   let discount = 0;
   const normalizedCode = (couponCode || '').trim().toUpperCase();
   if (normalizedCode === 'FRESH10' && subtotal >= 300) {

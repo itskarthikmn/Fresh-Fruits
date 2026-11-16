@@ -37,13 +37,13 @@ test('webhook signature is computed over the exact raw bytes', () => {
   assert.equal(verifyWebhookSignature(raw, sig, ''), false);
 });
 
-test('server pricing: delivery fee, coupons and paise conversion', () => {
+test('server pricing: free delivery, coupons and paise conversion', () => {
   const apple = { ...SEED_PRODUCTS[0], price: 180 };
   assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 1 }]), {
-    subtotal: 180, deliveryFee: 30, discount: 0, totalAmount: 210,
+    subtotal: 180, deliveryFee: 0, discount: 0, totalAmount: 180,
   });
   assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 2 }], 'fresh10'), {
-    subtotal: 360, deliveryFee: 30, discount: 36, totalAmount: 354,
+    subtotal: 360, deliveryFee: 0, discount: 36, totalAmount: 324,
   });
   assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 3 }], 'ORCHARD50'), {
     subtotal: 540, deliveryFee: 0, discount: 50, totalAmount: 490,
