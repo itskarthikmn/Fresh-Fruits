@@ -1,7 +1,7 @@
-/** Shop details shown in the footer and policy pages. Replace these before real trading. */
+/** Shop details shown in the footer and policy pages. */
 export const STORE_INFO = {
   name: 'FreshFruits',
-  supportEmail: 'support@freshfruits.example',
-  supportPhone: '+91 22 4890 1120',
+  supportEmail: 'thekarthikmn@gmail.com',
+  supportPhone: '+91 80888 10027',
   policiesUpdated: '12 December 2026',
 };
