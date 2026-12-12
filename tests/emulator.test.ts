@@ -310,9 +310,19 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
     }
   });
 
-  test('burst of simultaneous checkouts is serialised by the lease', async () => {
-    process.env.RAZORPAY_KEY_ID = 'rzp_live_RegressionFake04';
+  test('burst of simultaneous checkouts creates exactly one Razorpay order', async () => {
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_BurstFake04';
     process.env.RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+    const { getRazorpayClient } = await import('../server/razorpay.ts');
+    const client = getRazorpayClient().client as any;
+    const created: any[] = [];
+    client.orders.create = async (params: any) => {
+      const order = { id: `order_Burst${created.length + 1}`, amount: params.amount, currency: params.currency, status: 'created' };
+      created.push(order);
+      await new Promise((r) => setTimeout(r, 400)); // a realistic gateway delay, so requests overlap
+      return order;
+    };
+    client.orders.fetch = async (id: string) => created.find((o) => o.id === id);
     const payload = {
       items: [{ productId: 'robusta-bananas', quantity: 3 }],
       customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
@@ -322,14 +332,14 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
       const results = await Promise.all(
         [1, 2, 3, 4, 5].map(() => srv.request('POST', '/api/payments/create-order', { token: tokens.alice, json: payload }))
       );
-      const statuses = results.map((r) => `${r.status}:${r.data.code}`);
+      const statuses = results.map((r) => `${r.status}:${r.data.code || r.data.razorpayOrder?.id}`);
+      assert.equal(created.length, 1, `Razorpay orders created: ${created.length} (${statuses})`);
+      assert.equal(results.filter((r) => r.status === 201).length, 1, `${statuses}`);
       for (const r of results) {
-        assert.ok(
-          (r.status === 409 && r.data.code === 'CHECKOUT_IN_PROGRESS') || (r.status === 502 && r.data.stage === 'create_order'),
-          `unexpected response ${statuses}`
-        );
+        // Everyone else either waits their turn and reuses that order, or is asked to retry.
+        const ok = r.status === 409 ? r.data.code === 'CHECKOUT_IN_PROGRESS' : r.data.razorpayOrder?.id === 'order_Burst1';
+        assert.ok(ok, `unexpected response ${statuses}`);
       }
-      assert.ok(results.some((r) => r.status === 409), `lease never contended: ${statuses}`);
     } finally {
       delete process.env.RAZORPAY_KEY_ID;
       delete process.env.RAZORPAY_KEY_SECRET;
@@ -344,6 +354,95 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
     assert.equal(res.data.subtotal, 360);
     assert.equal(res.data.totalAmount, 324);
     assert.equal(res.data.deliveryFee, 0);
+  });
+
+  test('cart/calculate: a cart with only unavailable products totals ₹0, not ₹1', async () => {
+    const res = await srv.request('POST', '/api/cart/calculate', {
+      json: { items: [{ productId: 'no-such-fruit', quantity: 2 }] },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.data.subtotal, 0);
+    assert.equal(res.data.totalAmount, 0);
+    assert.equal(res.data.canCheckout, false);
+    assert.equal(res.data.stockIssues.length, 1);
+  });
+
+  test('cart API: saved per user, validated, merged, cleared; requires sign-in', async () => {
+    assert.equal((await srv.request('GET', '/api/cart')).status, 401);
+    assert.equal((await srv.request('PUT', '/api/cart', { json: { items: [] } })).status, 401);
+
+    const empty = await srv.request('GET', '/api/cart', { token: tokens.bob });
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.data.items, []);
+
+    const saved = await srv.request('PUT', '/api/cart', {
+      token: tokens.bob,
+      json: { items: [{ productId: 'kiwi', quantity: 2 }, { productId: 'kiwi', quantity: 1 }, { productId: 'kashmir-apples', quantity: 1 }] },
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.data.items, [{ productId: 'kiwi', quantity: 3 }, { productId: 'kashmir-apples', quantity: 1 }]);
+
+    const doc = (await db.collection('carts').doc(uids.bob).get()).data()!;
+    assert.equal(doc.userId, uids.bob);
+    assert.equal(doc.items.length, 2);
+
+    // Alice cannot see Bob's cart: each user only ever gets their own carts/{uid}.
+    assert.deepEqual((await srv.request('GET', '/api/cart', { token: tokens.alice })).data.items, []);
+
+    for (const items of [
+      'not-an-array',
+      [{ productId: 'kiwi', quantity: 0 }],
+      [{ productId: 'kiwi', quantity: 101 }],
+      [{ productId: '../etc', quantity: 1 }],
+      Array.from({ length: 51 }, (_, i) => ({ productId: `p${i}`, quantity: 1 })),
+    ]) {
+      const bad = await srv.request('PUT', '/api/cart', { token: tokens.bob, json: { items } });
+      assert.equal(bad.status, 400, `expected 400 for ${JSON.stringify(items).slice(0, 60)}`);
+    }
+
+    const cleared = await srv.request('PUT', '/api/cart', { token: tokens.bob, json: { items: [] } });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual((await srv.request('GET', '/api/cart', { token: tokens.bob })).data.items, []);
+  });
+
+  test('admin: edit delivery details (validated, admin-only, locked once delivered)', async () => {
+    await seedPendingOrder('ORD-DELIV', uids.alice, [['kiwi', 120, 1]]);
+    await db.collection('orders').doc('ORD-DELIV').update({ paymentStatus: 'CAPTURED', orderStatus: 'Confirmed' });
+    const details = {
+      customerDetails: { fullName: 'Alice Kumar', email: 'alice.new@example.com', phone: '+91 98450 12345' },
+      deliveryAddress: { address: '7 Residency Road, Flat 3B', city: 'Bengaluru', state: 'Karnataka', pinCode: '560025', instructions: 'Call on arrival' },
+    };
+
+    const asCustomer = await srv.request('PATCH', '/api/admin/orders/ORD-DELIV/delivery', { token: tokens.alice, json: details });
+    assert.equal(asCustomer.status, 403);
+
+    const badPin = await srv.request('PATCH', '/api/admin/orders/ORD-DELIV/delivery', {
+      token: tokens.admin,
+      json: { ...details, deliveryAddress: { ...details.deliveryAddress, pinCode: '12' } },
+    });
+    assert.equal(badPin.status, 400);
+
+    const missing = await srv.request('PATCH', '/api/admin/orders/ORD-NOPE/delivery', { token: tokens.admin, json: details });
+    assert.equal(missing.status, 404);
+
+    const ok = await srv.request('PATCH', '/api/admin/orders/ORD-DELIV/delivery', { token: tokens.admin, json: details });
+    assert.equal(ok.status, 200);
+    const stored = await orderOf('ORD-DELIV');
+    assert.equal(stored.deliveryAddress.pinCode, '560025');
+    assert.equal(stored.deliveryAddress.instructions, 'Call on arrival');
+    assert.equal(stored.customerDetails.phone, '9845012345'); // normalised like checkout
+    assert.equal(stored.deliveryUpdatedBy, 'thekarthikmn@gmail.com');
+    assert.equal(stored.paymentStatus, 'CAPTURED'); // nothing else touched
+    assert.equal(stored.totalAmount, 120);
+
+    // The customer sees the change on their own order page.
+    const seen = await srv.request('GET', '/api/orders/ORD-DELIV', { token: tokens.alice });
+    assert.equal(seen.data.order.deliveryAddress.address, '7 Residency Road, Flat 3B');
+
+    await db.collection('orders').doc('ORD-DELIV').update({ orderStatus: 'Delivered' });
+    const locked = await srv.request('PATCH', '/api/admin/orders/ORD-DELIV/delivery', { token: tokens.admin, json: details });
+    assert.equal(locked.status, 400);
+    assert.equal(locked.data.code, 'DELIVERY_LOCKED');
   });
 
   test('successful payment (signed webhook): order confirmed, stock deducted exactly once', async () => {
@@ -466,6 +565,316 @@ describe('emulator end-to-end', { skip: !EMULATED && 'Firebase emulators not run
     assert.equal(ok.status, 201);
     const put = await srv.request('PUT', `/api/admin/products/${ok.data.product.id}`, { token: tokens.admin, json: { price: 95 } });
     assert.equal(put.data.product.price, 95);
+  });
+
+  // --- Cancellation, refunds and stock ----------------------------------------------------------
+  // Razorpay's refund API is replaced by a stand-in; everything else is the real code path.
+  type FakeRefund = { id: string; payment_id: string; amount: number; status: string; notes: Record<string, string> };
+  const fakeRazorpay = { mode: 'processed' as 'processed' | 'pending' | 'reject' | 'timeout', refunds: [] as FakeRefund[] };
+  let emails: Array<{ to: string; subject: string }> = [];
+  const refundOf = async (id: string) => (await db.collection('refunds').doc(id).get()).data()!;
+  const settleEmails = () => new Promise((r) => setTimeout(r, 20));
+
+  async function withFakeRazorpay(run: () => Promise<void>) {
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_RefundFake01';
+    process.env.RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+    const { getRazorpayClient } = await import('../server/razorpay.ts');
+    const { captureEmailsForTests } = await import('../server/email.ts');
+    const client = getRazorpayClient().client as any;
+    client.payments.refund = async (paymentId: string, params: any) => {
+      if (fakeRazorpay.mode === 'reject') throw { statusCode: 400, error: { description: 'Not enough balance' } };
+      const refund = { id: `rfnd_${fakeRazorpay.refunds.length + 1}`, payment_id: paymentId, amount: params.amount, notes: params.notes, status: 'pending' };
+      if (fakeRazorpay.mode !== 'pending') refund.status = 'processed';
+      fakeRazorpay.refunds.push(refund);
+      if (fakeRazorpay.mode === 'timeout') throw new Error('socket hang up');
+      return refund;
+    };
+    client.payments.fetchMultipleRefund = async (paymentId: string) => ({ items: fakeRazorpay.refunds.filter((r) => r.payment_id === paymentId) });
+    client.refunds.fetch = async (id: string) => fakeRazorpay.refunds.find((r) => r.id === id);
+    client.orders.fetchPayments = async () => ({ items: [] });
+    emails = [];
+    fakeRazorpay.mode = 'processed';
+    captureEmailsForTests((mail) => emails.push(mail));
+    try {
+      await run();
+    } finally {
+      captureEmailsForTests(null);
+      delete process.env.RAZORPAY_KEY_ID;
+      delete process.env.RAZORPAY_KEY_SECRET;
+    }
+  }
+  async function paidOrder(id: string, qty = 2) {
+    const order = await seedPendingOrder(id, uids.alice, [['papaya-test', 50, qty]]);
+    const paid = await srv.request('POST', '/api/payments/webhook', signedWebhook(capturedEvent(order.razorpayOrderId, `pay_${id}`, order.totalAmount * 100), `evt_${id}`));
+    assert.equal(paid.data.event.status, 'PROCESSED');
+    return order;
+  }
+  const setTestStock = (stock: number) =>
+    db.collection('products').doc('papaya-test').set({
+      id: 'papaya-test', name: 'Test Papaya', category: 'Tropical Fruits', description: 'x', price: 50, unit: 'kg', stock,
+      imageUrl: '/x.jpg', featured: false, bestSeller: false, seasonal: false, enabled: true, origin: 'India',
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+  const refundEvent = (event: string, refund: FakeRefund, eventId: string, amount = refund.amount) =>
+    srv.request('POST', '/api/payments/webhook', signedWebhook(
+      { event, payload: { refund: { entity: { ...refund, amount, status: event.split('.')[1] } }, payment: { entity: { id: refund.payment_id } } } }, eventId));
+
+  test('customer cancels a paid order: full refund, stock back once, emails sent', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      await paidOrder('ORD-CANCEL1', 3);
+      assert.equal(await stockOf('papaya-test'), 7);
+
+      assert.equal((await srv.request('POST', '/api/orders/ORD-CANCEL1/cancel', { token: tokens.bob, json: {} })).status, 404);
+      const res = await srv.request('POST', '/api/orders/ORD-CANCEL1/cancel', { token: tokens.alice, json: {} });
+      assert.equal(res.status, 200, JSON.stringify(res.data));
+      assert.equal(res.data.order.orderStatus, 'Refunded');
+      assert.equal(res.data.order.cancelledBy, 'customer');
+      assert.equal(res.data.refund.amount, 150);
+      assert.equal(await stockOf('papaya-test'), 10);
+
+      const again = await srv.request('POST', '/api/orders/ORD-CANCEL1/cancel', { token: tokens.alice, json: {} });
+      assert.equal(again.status, 409);
+      assert.equal(await stockOf('papaya-test'), 10);
+      await settleEmails();
+      assert.deepEqual(emails.map((m) => m.subject.split(' – ')[0]), ['Order confirmed', 'Refund of ₹150 issued']);
+      assert.equal(emails[0].to, 'buyer@example.com');
+    });
+  });
+
+  test('customer cannot cancel once packing has started; nothing is refunded', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      await paidOrder('ORD-CANCEL2');
+      await srv.request('PATCH', '/api/admin/orders/ORD-CANCEL2/status', { token: tokens.admin, json: { orderStatus: 'Preparing' } });
+      const before = fakeRazorpay.refunds.length;
+      const res = await srv.request('POST', '/api/orders/ORD-CANCEL2/cancel', { token: tokens.alice, json: {} });
+      assert.equal(res.status, 409);
+      assert.equal(fakeRazorpay.refunds.length, before);
+      assert.equal((await orderOf('ORD-CANCEL2')).orderStatus, 'Preparing');
+      assert.equal(await stockOf('papaya-test'), 8);
+    });
+  });
+
+  test('unpaid order: customer cancels; a late payment does not take stock', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      const order = await seedPendingOrder('ORD-CANCEL3', uids.alice, [['papaya-test', 50, 2]]);
+      const res = await srv.request('POST', '/api/orders/ORD-CANCEL3/cancel', { token: tokens.alice, json: {} });
+      assert.equal(res.data.order.orderStatus, 'Cancelled');
+      await srv.request('POST', '/api/payments/webhook', signedWebhook(capturedEvent(order.razorpayOrderId, 'pay_late', 10000), 'evt_late'));
+      const late = await orderOf('ORD-CANCEL3');
+      assert.equal(late.orderStatus, 'Cancelled');
+      assert.equal(late.paymentStatus, 'CAPTURED');
+      assert.equal(await stockOf('papaya-test'), 10);
+    });
+  });
+
+  test('admin cancels then refunds: stock is restored once, only what was taken', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(1); // the order needs 2, so only 1 unit can be taken
+      await paidOrder('ORD-CANCEL4');
+      assert.equal(await stockOf('papaya-test'), 0);
+      await srv.request('PATCH', '/api/admin/orders/ORD-CANCEL4/status', { token: tokens.admin, json: { orderStatus: 'Cancelled' } });
+      assert.equal(await stockOf('papaya-test'), 1);
+      const refund = await srv.request('POST', '/api/payments/PAY-ORD-CANCEL4/refund', { token: tokens.admin, json: {} });
+      assert.equal(refund.status, 201);
+      assert.equal(refund.data.order.orderStatus, 'Refunded');
+      assert.equal(await stockOf('papaya-test'), 1);
+    });
+  });
+
+  test('partial refund and refund after delivery do not touch stock', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      await paidOrder('ORD-PART');
+      const part = await srv.request('POST', '/api/payments/PAY-ORD-PART/refund', { token: tokens.admin, json: { amount: 30 } });
+      assert.equal(part.data.order.orderStatus, 'Confirmed');
+      assert.equal(part.data.payment.status, 'PARTIALLY_REFUNDED');
+      assert.equal(await stockOf('papaya-test'), 8);
+      for (const orderStatus of ['Preparing', 'Out for Delivery', 'Delivered']) {
+        assert.equal((await srv.request('PATCH', '/api/admin/orders/ORD-PART/status', { token: tokens.admin, json: { orderStatus } })).status, 200);
+      }
+      const rest = await srv.request('POST', '/api/payments/PAY-ORD-PART/refund', { token: tokens.admin, json: {} });
+      assert.equal(rest.data.refund.amount, 70);
+      assert.equal(rest.data.payment.status, 'REFUNDED');
+      assert.equal(await stockOf('papaya-test'), 8);
+    });
+  });
+
+  test('pending refund is completed by the refund.processed webhook', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      await paidOrder('ORD-RPEND');
+      fakeRazorpay.mode = 'pending';
+      const res = await srv.request('POST', '/api/payments/PAY-ORD-RPEND/refund', { token: tokens.admin, json: {} });
+      assert.equal(res.data.refund.status, 'PENDING');
+      const gateway = fakeRazorpay.refunds.at(-1)!;
+
+      const wrong = await refundEvent('refund.processed', gateway, 'evt_r_wrong', 1);
+      assert.equal(wrong.data.event.status, 'REJECTED_AMOUNT_MISMATCH');
+      assert.equal((await refundOf(res.data.refund.refundId)).status, 'PENDING');
+
+      assert.equal((await refundEvent('refund.processed', gateway, 'evt_r_ok')).data.event.status, 'PROCESSED');
+      assert.equal((await refundOf(res.data.refund.refundId)).status, 'PROCESSED');
+      const payment = (await db.collection('payments').doc('PAY-ORD-RPEND').get()).data()!;
+      assert.equal(payment.refundedAmount, 100); // counted once
+      assert.equal(await stockOf('papaya-test'), 10);
+
+      const foreign = await refundEvent('refund.processed', { ...gateway, id: 'rfnd_other', notes: {} }, 'evt_r_other');
+      assert.equal(foreign.data.event.status, 'IGNORED_UNKNOWN_ORDER');
+    });
+  });
+
+  test('refund.failed webhook: balance is refundable again and the order is not left as Refunded', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      await paidOrder('ORD-RFAIL');
+      fakeRazorpay.mode = 'pending';
+      const res = await srv.request('POST', '/api/payments/PAY-ORD-RFAIL/refund', { token: tokens.admin, json: {} });
+      await refundEvent('refund.failed', fakeRazorpay.refunds.at(-1)!, 'evt_r_fail');
+      assert.equal((await refundOf(res.data.refund.refundId)).status, 'FAILED');
+      const order = await orderOf('ORD-RFAIL');
+      assert.equal(order.orderStatus, 'Cancelled');
+      assert.equal(order.paymentStatus, 'CAPTURED');
+      fakeRazorpay.mode = 'processed';
+      const retry = await srv.request('POST', '/api/payments/PAY-ORD-RFAIL/refund', { token: tokens.admin, json: {} });
+      assert.equal(retry.status, 201);
+      assert.equal(retry.data.refund.amount, 100);
+      assert.equal(await stockOf('papaya-test'), 10); // not restocked a second time
+    });
+  });
+
+  test('refund refused by Razorpay is rolled back; a timeout stays pending until re-checked', async () => {
+    await withFakeRazorpay(async () => {
+      await setTestStock(10);
+      await paidOrder('ORD-RERR');
+      fakeRazorpay.mode = 'reject';
+      const refused = await srv.request('POST', '/api/payments/PAY-ORD-RERR/refund', { token: tokens.admin, json: {} });
+      assert.equal(refused.status, 502);
+      assert.equal(refused.data.error, 'Not enough balance');
+      assert.equal((await orderOf('ORD-RERR')).orderStatus, 'Confirmed');
+      assert.equal(await stockOf('papaya-test'), 8);
+
+      fakeRazorpay.mode = 'timeout';
+      const unknown = await srv.request('POST', '/api/payments/PAY-ORD-RERR/refund', { token: tokens.admin, json: {} });
+      assert.equal(unknown.data.code, 'REFUND_STATUS_UNKNOWN');
+      const twice = await srv.request('POST', '/api/payments/PAY-ORD-RERR/refund', { token: tokens.admin, json: {} });
+      assert.equal(twice.status, 400); // no double refund while the first is unresolved
+
+      const pending = (await db.collection('refunds').where('localOrderId', '==', 'ORD-RERR').where('status', '==', 'PENDING').get()).docs[0].id;
+      assert.equal((await srv.request('POST', `/api/admin/refunds/${pending}/sync`, { token: tokens.alice, json: {} })).status, 403);
+      const synced = await srv.request('POST', `/api/admin/refunds/${pending}/sync`, { token: tokens.admin, json: {} });
+      assert.equal(synced.data.refund.status, 'PROCESSED');
+      assert.equal(synced.data.order.orderStatus, 'Refunded');
+      assert.equal(await stockOf('papaya-test'), 10);
+    });
+  });
+
+  // --- Coupons, delivery area, images, reviews, wishlist ----------------------------------------
+  const checkoutBody = (extra: object = {}, pinCode = '560025') => ({
+    items: [{ productId: 'robusta-bananas', quantity: 1 }],
+    customerDetails: { fullName: 'Alice A', email: 'alice@example.com', phone: '9876543210' },
+    deliveryAddress: { address: '4 Residency Rd', city: 'Bengaluru', state: 'Karnataka', pinCode },
+    ...extra,
+  });
+
+  test('coupons: admin manages them; expired, off and unknown codes are refused', async () => {
+    const save = (code: string, body: object, token = tokens.admin) => srv.request('PUT', `/api/admin/coupons/${code}`, { token, json: body });
+    const coupon = { type: 'percent', value: 50, minSubtotal: 100, maxDiscount: 80, active: true, expiresAt: '' };
+    assert.equal((await save('HALF', coupon, tokens.alice)).status, 403);
+    assert.equal((await save('HALF', { ...coupon, value: 101 })).status, 400);
+    assert.equal((await save('HALF', coupon)).status, 200);
+
+    const calc = (couponCode: string) =>
+      srv.request('POST', '/api/cart/calculate', { json: { items: [{ productId: 'kashmir-apples', quantity: 2 }], couponCode } });
+    assert.equal((await calc('half')).data.discount, 80);
+    assert.equal((await srv.request('POST', '/api/coupons/validate', { json: { code: 'half' } })).data.coupon.code, 'HALF');
+
+    await save('HALF', { ...coupon, expiresAt: '2020-01-01T00:00:00.000Z' });
+    const expired = await calc('HALF');
+    assert.equal(expired.data.discount, 0);
+    assert.match(expired.data.couponError, /expired/);
+    await withFakeRazorpay(async () => {
+      const res = await srv.request('POST', '/api/payments/create-order', { token: tokens.alice, json: checkoutBody({ couponCode: 'HALF' }) });
+      assert.equal(res.data.code, 'COUPON_INVALID');
+    });
+    await save('HALF', { ...coupon, active: false });
+    assert.match((await calc('HALF')).data.couponError, /not valid/);
+
+    // Deleted built-in coupons stay deleted.
+    assert.equal((await srv.request('DELETE', '/api/admin/coupons/ORCHARD50', { token: tokens.admin })).status, 200);
+    const codes = (await srv.request('GET', '/api/admin/coupons', { token: tokens.admin })).data.coupons.map((c: any) => c.code);
+    assert.deepEqual(codes.sort(), ['FRESH10', 'HALF']);
+  });
+
+  test('delivery area: checkout is refused outside the configured PIN codes', async () => {
+    const check = async (pin: string) => (await srv.request('GET', `/api/delivery/check?pinCode=${pin}`)).data.deliverable;
+    assert.equal(await check('110001'), true); // nothing configured: everywhere
+    assert.equal((await srv.request('GET', '/api/delivery/check?pinCode=012345')).status, 400);
+    const save = (deliveryPinPrefixes: unknown, token = tokens.admin) =>
+      srv.request('PUT', '/api/admin/settings', { token, json: { deliveryPinPrefixes } });
+    assert.equal((await save(['560'], tokens.alice)).status, 403);
+    assert.equal((await save(['56a'])).status, 400);
+    assert.equal((await save(['560', '562114'])).status, 200);
+    assert.deepEqual([await check('560038'), await check('562114'), await check('562115')], [true, true, false]);
+    await withFakeRazorpay(async () => {
+      const res = await srv.request('POST', '/api/payments/create-order', { token: tokens.alice, json: checkoutBody({}, '110001') });
+      assert.equal(res.data.code, 'NOT_DELIVERABLE');
+    });
+    await save([]);
+  });
+
+  test('product images: real images only, admin only, served back unchanged', async () => {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    const upload = (body: Buffer, token: string, type = 'image/png') =>
+      fetch(`${srv.base}/api/admin/images`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': type }, body: new Uint8Array(body) });
+    assert.equal((await upload(png, tokens.alice)).status, 403);
+    assert.equal((await upload(Buffer.from('<svg onload="alert(1)"></svg>'), tokens.admin, 'image/svg+xml')).status, 400);
+    assert.equal((await upload(Buffer.alloc(800 * 1024), tokens.admin)).status, 413);
+    const ok = await upload(png, tokens.admin);
+    assert.equal(ok.status, 201);
+    const { imageUrl } = (await ok.json()) as { imageUrl: string };
+    const served = await fetch(srv.base + imageUrl);
+    assert.equal(served.headers.get('content-type'), 'image/png');
+    assert.match(served.headers.get('cache-control')!, /immutable/);
+    assert.deepEqual(Buffer.from(await served.arrayBuffer()), png);
+  });
+
+  test('reviews: only after delivery, one per customer, totals stay correct, no private data', async () => {
+    const url = '/api/products/papaya-test/reviews';
+    await setTestStock(10);
+    const put = (token: string, body: object) => srv.request('PUT', `${url}/mine`, { token, json: body });
+    assert.equal((await put(tokens.bob, { rating: 5 })).status, 403);
+    // Alice received ORD-PART earlier; it was refunded after delivery, so deliver another order.
+    await seedPendingOrder('ORD-REV', uids.alice, [['papaya-test', 50, 1]]);
+    await db.collection('orders').doc('ORD-REV').update({ orderStatus: 'Delivered' });
+    assert.equal((await put(tokens.alice, { rating: 6 })).status, 400);
+    assert.equal((await put(tokens.alice, { rating: 5, comment: 'Sweet' })).status, 200);
+    assert.equal((await put(tokens.alice, { rating: 3, comment: 'Okay' })).status, 200);
+    const list = (await srv.request('GET', url)).data.reviews;
+    assert.equal(list.length, 1);
+    assert.equal(list[0].rating, 3);
+    assert.ok(!JSON.stringify(list).includes(uids.alice));
+    let product = (await srv.request('GET', '/api/products/papaya-test')).data.product;
+    assert.deepEqual([product.ratingCount, product.ratingSum], [1, 3]);
+
+    assert.equal((await srv.request('DELETE', `/api/admin/reviews/${list[0].reviewId}`, { token: tokens.alice })).status, 403);
+    assert.equal((await srv.request('DELETE', `/api/admin/reviews/${list[0].reviewId}`, { token: tokens.admin })).status, 200);
+    product = (await srv.request('GET', '/api/products/papaya-test')).data.product;
+    assert.deepEqual([product.ratingCount, product.ratingSum], [0, 0]);
+  });
+
+  test('wishlist: private per customer', async () => {
+    const mine = async (token: string) => (await srv.request('GET', '/api/wishlist', { token })).data.productIds;
+    assert.equal((await srv.request('GET', '/api/wishlist')).status, 401);
+    assert.equal((await srv.request('PUT', '/api/wishlist/no-such-fruit', { token: tokens.alice })).status, 404);
+    await srv.request('PUT', '/api/wishlist/kiwi', { token: tokens.alice });
+    await srv.request('PUT', '/api/wishlist/kiwi', { token: tokens.alice });
+    assert.deepEqual(await mine(tokens.alice), ['kiwi']);
+    assert.deepEqual(await mine(tokens.bob), []);
+    await srv.request('DELETE', '/api/wishlist/kiwi', { token: tokens.alice });
+    assert.deepEqual(await mine(tokens.alice), []);
   });
 
   // --- Firestore security rules (client SDK path, enforced by the emulator) ---------------------

@@ -49,7 +49,7 @@ export const LoginPage: React.FC = () => {
             <Leaf className="w-5 h-5" />
           </div>
           <h1 className="font-display text-2xl font-bold text-[#14281D]">
-            Welcome Back to FreshBasket
+            Welcome Back to FreshFruits
           </h1>
           <p className="text-xs text-stone-600">
             Sign in to access your saved basket, delivery addresses, and order history.
@@ -121,10 +121,15 @@ export const LoginPage: React.FC = () => {
           >
             {submitting ? 'Signing In...' : 'Sign In'}
           </button>
+          <p className="text-right text-xs">
+            <Link to="/forgot-password" className="font-semibold text-[#1B4332] hover:underline">
+              Forgot your password?
+            </Link>
+          </p>
         </form>
 
         <p className="text-center text-xs text-stone-600">
-          New to FreshBasket?{' '}
+          New to FreshFruits?{' '}
           <Link
             to={`/register?redirect=${encodeURIComponent(redirect)}`}
             className="font-semibold text-[#1B4332] hover:underline"
@@ -184,7 +189,7 @@ export const RegisterPage: React.FC = () => {
             <Leaf className="w-5 h-5" />
           </div>
           <h1 className="font-display text-2xl font-bold text-[#14281D]">
-            Create Your FreshBasket Account
+            Create Your FreshFruits Account
           </h1>
           <p className="text-xs text-stone-600">
             Shop handpicked seasonal fruits with doorstep delivery and real-time order tracking.

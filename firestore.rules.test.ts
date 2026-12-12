@@ -1,5 +1,5 @@
 /**
- * Firestore Security Rules Test Suite for FreshBasket
+ * Firestore Security Rules Test Suite for FreshFruits
  * Verifies that all "Dirty Dozen" adversarial payloads return PERMISSION_DENIED.
  */
 

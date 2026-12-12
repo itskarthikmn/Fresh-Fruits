@@ -18,7 +18,7 @@ export const HomePage: React.FC = () => {
   const handleNewsletterSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newsletterEmail.trim()) return;
-    showToast('Subscribed to FreshBasket seasonal harvest updates!', 'success');
+    showToast('Subscribed to FreshFruits seasonal harvest updates!', 'success');
     setNewsletterEmail('');
   };
 
@@ -79,7 +79,7 @@ export const HomePage: React.FC = () => {
               <div className="relative rounded-3xl overflow-hidden border border-stone-200 shadow-lg bg-stone-100 aspect-[16/10]">
                 <ResilientFruitImage
                   src={HERO_BANNER_IMAGE}
-                  alt="FreshBasket assortment of Kashmir apples, Alphonso mangoes, Nagpur oranges and berries"
+                  alt="FreshFruits assortment of Kashmir apples, Alphonso mangoes, Nagpur oranges and berries"
                   priority
                   className="w-full h-full"
                 />
@@ -88,8 +88,7 @@ export const HomePage: React.FC = () => {
                     Morning Harvest Batch Verified
                   </p>
                   <p className="text-[11px] text-stone-600 mt-0.5">
-                    Free doorstep delivery on every order · Code:{' '}
-                    <span className="font-mono font-semibold text-[#E76F51]">FRESH10</span>
+                    Free doorstep delivery on every order
                   </p>
                 </div>
               </div>
@@ -222,15 +221,15 @@ export const HomePage: React.FC = () => {
         </div>
       </section>
 
-      {/* WHY CHOOSE FRESHBASKET */}
+      {/* WHY CHOOSE FRESHFRUITS */}
       <section className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
         <div className="bg-white rounded-3xl border border-stone-200/90 p-8 sm:p-12">
           <div className="max-w-2xl mb-10">
             <p className="text-xs font-semibold uppercase tracking-wider text-[#2D6A4F]">
-              The FreshBasket Standard
+              The FreshFruits Standard
             </p>
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#14281D] mt-1">
-              Why Choose FreshBasket
+              Why Choose FreshFruits
             </h2>
             <p className="text-sm text-stone-600 mt-2">
               Every basket goes through a three-stage quality inspection before leaving our

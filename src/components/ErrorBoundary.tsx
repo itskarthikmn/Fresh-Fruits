@@ -46,7 +46,7 @@ export class ErrorBoundary extends React.Component<
               <AlertTriangle className="w-6 h-6" />
             </div>
             <h1 className="text-xl font-bold text-[#14281D] mb-2">
-              Something went wrong while loading FreshBasket
+              Something went wrong while loading FreshFruits
             </h1>
             <p className="text-sm text-stone-600 mb-4">
               {this.state.firestoreErrorDetails

@@ -4,7 +4,7 @@ import { ShoppingBag, User } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
 export const Navbar: React.FC = () => {
-  const { cartSummary, firebaseUser, isAdmin, toast } = useStore();
+  const { cartSummary, firebaseUser, isAdmin } = useStore();
   const location = useLocation();
 
   const isActive = (path: string) =>
@@ -18,7 +18,7 @@ export const Navbar: React.FC = () => {
             to="/"
             className="text-xl font-bold tracking-tight text-[#1B4332] font-display whitespace-nowrap shrink-0"
           >
-            FreshBasket
+            FreshFruits
           </Link>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-stone-600">
@@ -93,12 +93,6 @@ export const Navbar: React.FC = () => {
           </div>
         </div>
       </header>
-
-      {toast && (
-        <div className="fixed bottom-5 right-5 z-50 max-w-sm bg-[#14281D] text-white px-4 py-3 rounded-xl shadow-lg border border-stone-700 text-sm flex items-center gap-3">
-          <span>{toast.title}</span>
-        </div>
-      )}
     </>
   );
 };

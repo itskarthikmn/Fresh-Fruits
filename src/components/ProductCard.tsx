@@ -5,6 +5,8 @@ import { useStore } from '../context/StoreContext';
 import { inventoryService } from '../services/productService';
 import { Product } from '../types';
 import { ResilientFruitImage } from './ResilientFruitImage';
+import { Stars } from './Stars';
+import { WishlistButton } from './WishlistButton';
 
 interface ProductCardProps {
   product: Product;
@@ -35,7 +37,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
   };
 
   return (
-    <article className="group bg-white border border-stone-200/80 rounded-2xl overflow-hidden flex flex-col transition-transform duration-150 hover:-translate-y-0.5 hover:shadow-md">
+    <article className="group relative bg-white border border-stone-200/80 rounded-2xl overflow-hidden flex flex-col transition-transform duration-150 hover:-translate-y-0.5 hover:shadow-md">
       <Link to={`/product/${product.id}`} className="block relative aspect-[4/3] overflow-hidden bg-[#F4F1EA]">
         <ResilientFruitImage
           src={product.imageUrl}
@@ -44,6 +46,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
           className="w-full h-full transition-transform duration-200 group-hover:scale-[1.03]"
         />
       </Link>
+      <WishlistButton productId={product.id} productName={product.name} className="absolute top-3 right-3" />
 
       <div className="p-5 flex-1 flex flex-col justify-between gap-4">
         <div>
@@ -71,6 +74,11 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
           >
             {product.name}
           </Link>
+          {product.ratingCount ? (
+            <span className="mt-1 flex items-center gap-1.5 text-[11px] text-stone-500">
+              <Stars rating={(product.ratingSum || 0) / product.ratingCount} /> ({product.ratingCount})
+            </span>
+          ) : null}
 
           <p className="mt-1 text-xs text-stone-600 line-clamp-2 leading-relaxed">
             {product.description}

@@ -1,5 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
+import { STORE_INFO } from '../lib/storeInfo';
 
 export const Footer: React.FC = () => {
   return (
@@ -7,14 +8,14 @@ export const Footer: React.FC = () => {
       <div className="max-w-7xl mx-auto px-6 py-14 grid grid-cols-1 md:grid-cols-4 gap-10">
         <div className="md:col-span-1">
           <Link to="/" className="text-xl font-bold text-white font-display tracking-tight">
-            FreshBasket
+            FreshFruits
           </Link>
           <p className="mt-3 text-sm text-stone-400 leading-relaxed">
             Freshness Delivered to Your Doorstep. Handpicked orchard harvests delivered within hours
             of morning sorting.
           </p>
           <p className="mt-4 text-xs text-stone-400">
-            100% Carbide-Free · Cold-Chain Protected · Razorpay Test Mode Enabled
+            100% Carbide-Free · Cold-Chain Protected · Secure Razorpay Payments
           </p>
         </div>
 
@@ -78,19 +79,28 @@ export const Footer: React.FC = () => {
         <div>
           <h3 className="text-sm font-semibold text-white mb-4">Quality & Security</h3>
           <p className="text-sm text-stone-400 leading-relaxed">
-            All orders use server-authoritative pricing and HMAC-SHA256 verified Razorpay Test Mode
-            transactions. No real-money charges are processed in this portfolio environment.
+            Payments are handled by Razorpay and verified on our server. We never see or store your
+            card, UPI or bank details.
           </p>
           <p className="mt-4 text-xs text-stone-400 font-mono tabular-nums">
-            Support: care@freshbasket.in · +91 22 4890 1120
+            Support: {STORE_INFO.supportEmail} · {STORE_INFO.supportPhone}
           </p>
         </div>
       </div>
 
       <div className="border-t border-white/10">
         <div className="max-w-7xl mx-auto px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-stone-400">
-          <span>© 2026 FreshBasket Organic Produce Pvt. Ltd. All rights reserved.</span>
-          <div className="flex items-center gap-6">
+          <span>© 2026 FreshFruits. All rights reserved.</span>
+          <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
+            <Link to="/privacy" className="hover:text-white transition-colors">
+              Privacy
+            </Link>
+            <Link to="/terms" className="hover:text-white transition-colors">
+              Terms
+            </Link>
+            <Link to="/refund-policy" className="hover:text-white transition-colors">
+              Refunds & Cancellation
+            </Link>
             <Link to="/shop" className="hover:text-white transition-colors">
               Catalogue
             </Link>

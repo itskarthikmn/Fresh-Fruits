@@ -1,14 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import {
-  OperationType,
   auth,
   createUserWithEmailAndPassword,
-  db,
   getAuthHeaders,
   googleProvider,
-  handleFirestoreError,
   safeFetchJson,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -17,7 +13,8 @@ import {
 } from '../lib/firebase';
 import { cartService } from '../services/cartService';
 import { productService } from '../services/productService';
-import { CartItem, CategoryItem, Product, UserProfile } from '../types';
+import { shopService } from '../services/shopService';
+import { CartItem, CategoryItem, Coupon, Product, UserProfile } from '../types';
 
 interface ToastMessage {
   id: string;
@@ -34,8 +31,12 @@ interface StoreContextValue {
   categories: CategoryItem[];
   loadingCatalogue: boolean;
   cartItems: CartItem[];
-  couponCode: string;
-  setCouponCode: (code: string) => void;
+  coupon: Coupon | null;
+  /** Checks the code with the server; throws with a readable message if it cannot be used. */
+  applyCoupon: (code: string) => Promise<Coupon>;
+  removeCoupon: () => void;
+  wishlist: string[];
+  toggleWishlist: (productId: string) => Promise<void>;
   cartSummary: ReturnType<typeof cartService.calculateCartSummary>;
   toast: ToastMessage | null;
   showToast: (title: string, type?: 'success' | 'error' | 'info') => void;
@@ -113,7 +114,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [loadingCatalogue, setLoadingCatalogue] = useState(true);
 
   const [cartItems, setCartItems] = useState<CartItem[]>(() => cartService.loadLocalCart());
-  const [couponCode, setCouponCode] = useState('');
+  const [coupon, setCoupon] = useState<Coupon | null>(null);
+  const [wishlist, setWishlist] = useState<string[]>([]);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const showToast = useCallback(
@@ -148,51 +150,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!user) {
         setUserProfile(null);
         setIsAdmin(false);
+        setWishlist([]);
         setAuthReady(true);
         return;
       }
 
-      let firestoreProfile: UserProfile | null = null;
-
-      // 1. Read saved customer profile & delivery address directly from Firestore `users/{uid}`
-      try {
-        const snap = await getDoc(doc(db, 'users', user.uid));
-        if (snap.exists()) {
-          firestoreProfile = snap.data() as UserProfile;
-          setUserProfile(mergeUserProfiles(firestoreProfile, null, user));
-        }
-      } catch (err) {
-        // Non-fatal: the backend profile below is authoritative.
-        console.warn('Could not read saved profile from Firestore:', err);
-      }
-
-      // 2. Sync with backend `/api/auth/me` while preserving non-empty Firestore delivery fields
+      // 1. Load the saved profile + delivery address from the backend (creates it on first sign-in).
       try {
         const headers = await getAuthHeaders();
         const { ok, data } = await safeFetchJson<any>('/api/auth/me', { headers });
         if (ok && data?.user) {
-          const merged = mergeUserProfiles(firestoreProfile, data.user, user);
-          setUserProfile(merged);
+          setUserProfile(mergeUserProfiles(data.user, null, user));
           setIsAdmin(Boolean(data.isAdmin));
-        } else if (!firestoreProfile) {
-          const fallbackProfile = mergeUserProfiles(null, null, user);
-          setUserProfile(fallbackProfile);
-          setIsAdmin(false);
-          try {
-            await setDoc(doc(db, 'users', user.uid), fallbackProfile);
-          } catch {
-            // Non-blocking
-          }
-        }
-      } catch {
-        // If backend /api/auth/me is temporarily unreachable, ensure Firestore profile is active
-        if (!firestoreProfile) {
+        } else {
           setUserProfile(mergeUserProfiles(null, null, user));
           setIsAdmin(false);
         }
+      } catch {
+        // Backend temporarily unreachable: keep the user signed in with a basic profile.
+        setUserProfile(mergeUserProfiles(null, null, user));
+        setIsAdmin(false);
       }
 
-      // 3. Synchronize customer cart from Firestore `carts/{uid}`
+      shopService.fetchWishlist().then(setWishlist).catch(() => {});
+
+      // 2. Synchronize the saved cart through the backend (/api/cart)
       try {
         const remoteCart = await cartService.loadUserCart(user.uid);
         const localCart = cartService.loadLocalCart();
@@ -286,8 +268,36 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const clearCart = useCallback(() => {
     persistCart([]);
-    setCouponCode('');
+    setCoupon(null);
   }, [persistCart]);
+
+  const applyCoupon = useCallback(async (code: string) => {
+    const valid = await shopService.validateCoupon(code);
+    setCoupon(valid);
+    return valid;
+  }, []);
+
+  const removeCoupon = useCallback(() => setCoupon(null), []);
+
+  const toggleWishlist = useCallback(
+    async (productId: string) => {
+      if (!firebaseUser) {
+        showToast('Sign in to save fruits to your wishlist.', 'info');
+        return;
+      }
+      const save = !wishlist.includes(productId);
+      const apply = (on: boolean) =>
+        setWishlist((prev) => (on ? [...new Set([...prev, productId])] : prev.filter((id) => id !== productId)));
+      apply(save);
+      try {
+        await shopService.setWishlisted(productId, save);
+      } catch (err: any) {
+        apply(!save);
+        showToast(err.message || 'Your wishlist could not be updated.', 'error');
+      }
+    },
+    [firebaseUser, wishlist, showToast]
+  );
 
   const loginWithGoogle = useCallback(async () => {
     await signInWithPopup(auth, googleProvider);
@@ -297,7 +307,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const loginWithEmail = useCallback(
     async (email: string, password: string) => {
       await signInWithEmailAndPassword(auth, email, password);
-      showToast('Welcome back to FreshBasket.', 'success');
+      showToast('Welcome back to FreshFruits.', 'success');
     },
     [showToast]
   );
@@ -305,11 +315,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const registerWithEmail = useCallback(
     async (name: string, email: string, password: string) => {
       const cred = await createUserWithEmailAndPassword(auth, email, password);
-      await updateProfile(cred.user, { displayName: name });
+      const displayName = name.trim().slice(0, 120);
+      await updateProfile(cred.user, { displayName });
       const now = new Date().toISOString();
-      const newProfile: UserProfile = {
+      let newProfile: UserProfile = {
         uid: cred.user.uid,
-        name: name.trim().slice(0, 120),
+        name: displayName,
         email: email.trim().toLowerCase().slice(0, 160),
         phone: '',
         address: '',
@@ -320,15 +331,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createdAt: now,
         updatedAt: now,
       };
+      // The backend stores the profile. Send the chosen name explicitly: the first ID token was
+      // issued before updateProfile() and does not carry the display name yet.
       try {
-        await setDoc(doc(db, 'users', cred.user.uid), newProfile);
-      } catch (err) {
-        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-          handleFirestoreError(err, OperationType.CREATE, `users/${cred.user.uid}`);
-        }
+        const headers = await getAuthHeaders();
+        const { ok, data } = await safeFetchJson<any>('/api/auth/profile', {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({ name: displayName }),
+        });
+        if (ok && data?.user) newProfile = data.user;
+      } catch {
+        // Non-blocking: /api/auth/me creates the profile on the next load.
       }
       setUserProfile(newProfile);
-      showToast('Account created. Welcome to FreshBasket!', 'success');
+      showToast('Account created. Welcome to FreshFruits!', 'success');
     },
     [showToast]
   );
@@ -337,7 +354,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await signOut(auth);
     setUserProfile(null);
     setIsAdmin(false);
-    showToast('Signed out of FreshBasket.', 'info');
+    showToast('Signed out of FreshFruits.', 'info');
   }, [showToast]);
 
   const saveProfile = useCallback(
@@ -374,16 +391,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updatedAt: now,
       };
 
-      // 1. Persist directly to Cloud Firestore `users/{uid}`
-      try {
-        await setDoc(doc(db, 'users', firebaseUser.uid), updatedProfile);
-      } catch (err) {
-        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-          handleFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
-        }
-      }
-
-      // 2. Sync to backend `/api/auth/profile`
+      // The backend validates (10-digit phone, 6-digit PIN) and stores the profile in users/{uid}.
+      let failure = 'Could not reach the server. Your profile was not saved.';
       try {
         const headers = await getAuthHeaders();
         const { ok, data } = await safeFetchJson<any>('/api/auth/profile', {
@@ -398,21 +407,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           return data.user;
         }
+        failure = data?.error || 'Your profile could not be saved.';
       } catch {
-        // Firestore already updated above
+        // network failure: keep the default message
       }
 
-      setUserProfile(updatedProfile);
       if (!silent) {
-        showToast('Delivery profile saved.', 'success');
+        showToast(failure, 'error');
       }
-      return updatedProfile;
+      return base;
     },
     [firebaseUser, userProfile, showToast]
   );
 
 
-  const cartSummary = cartService.calculateCartSummary(cartItems, products, couponCode);
+  const cartSummary = cartService.calculateCartSummary(cartItems, products, coupon);
 
   return (
     <StoreContext.Provider
@@ -425,8 +434,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         categories,
         loadingCatalogue,
         cartItems,
-        couponCode,
-        setCouponCode,
+        coupon,
+        applyCoupon,
+        removeCoupon,
+        wishlist,
+        toggleWishlist,
         cartSummary,
         toast,
         showToast,

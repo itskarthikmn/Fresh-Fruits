@@ -5,6 +5,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Heart,
   Lock,
   LogOut,
   MapPin,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { orderService } from '../services/orderService';
+import { shopService } from '../services/shopService';
 import { Order, OrderStatus, PaymentRecord, RefundRecord } from '../types';
 
 export const AccountPage: React.FC = () => {
@@ -98,6 +100,13 @@ export const AccountPage: React.FC = () => {
           >
             <Package className="w-4 h-4" />
             <span>My Orders</span>
+          </Link>
+          <Link
+            to="/account/wishlist"
+            className="px-4 py-2.5 rounded-xl border border-stone-300 hover:bg-stone-100 text-xs font-semibold text-stone-700 inline-flex items-center gap-2"
+          >
+            <Heart className="w-4 h-4" />
+            <span>Wishlist</span>
           </Link>
           {isAdmin && (
             <Link
@@ -371,9 +380,12 @@ export const OrderDetailsPage: React.FC = () => {
   const [payment, setPayment] = useState<PaymentRecord | undefined>(undefined);
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [cancelling, setCancelling] = useState(false);
+  const { firebaseUser, authReady, refreshCatalogue, showToast } = useStore();
 
   useEffect(() => {
-    if (!id) return;
+    // Wait for sign-in to be restored, so opening an order link from an email works.
+    if (!id || !authReady) return;
     orderService
       .fetchOrderDetails(id)
       .then((data) => {
@@ -383,7 +395,37 @@ export const OrderDetailsPage: React.FC = () => {
       })
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, [id]);
+  }, [id, authReady, firebaseUser]);
+
+  const handleCancel = async () => {
+    if (!order) return;
+    const paid = order.paymentStatus === 'CAPTURED' || order.paymentStatus === 'PARTIALLY_REFUNDED';
+    const question = paid
+      ? 'Cancel this order? The amount you paid will be refunded to your original payment method.'
+      : 'Cancel this order?';
+    if (!window.confirm(question)) return;
+    setCancelling(true);
+    try {
+      const result = await shopService.cancelOrder(order.orderId);
+      showToast(
+        result.refund ? `Order cancelled. ₹${result.refund.amount} is being refunded.` : 'Order cancelled.',
+        'success'
+      );
+      refreshCatalogue();
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    }
+    // Show the real state either way (it may have changed while the page was open).
+    try {
+      const data = await orderService.fetchOrderDetails(order.orderId);
+      setOrder(data.order);
+      setPayment(data.payment);
+      setRefunds(data.refunds || []);
+    } catch {
+      // keep what is on screen
+    }
+    setCancelling(false);
+  };
 
   if (loading) {
     return (
@@ -428,14 +470,27 @@ export const OrderDetailsPage: React.FC = () => {
           </p>
         </div>
 
-        {(order.paymentStatus === 'PENDING' || order.paymentStatus === 'FAILED') && (
-          <Link
-            to={`/checkout?retryOrderId=${encodeURIComponent(order.orderId)}`}
-            className="px-5 py-2.5 rounded-xl bg-[#E76F51] text-white text-xs font-semibold self-start"
-          >
-            Complete / Retry Payment
-          </Link>
-        )}
+        <div className="flex flex-wrap gap-3 self-start">
+          {order.orderStatus === 'Pending Payment' && (
+            <Link
+              to={`/checkout?retryOrderId=${encodeURIComponent(order.orderId)}`}
+              className="px-5 py-2.5 rounded-xl bg-[#E76F51] text-white text-xs font-semibold"
+            >
+              Complete / Retry Payment
+            </Link>
+          )}
+          {order.customerId === firebaseUser?.uid &&
+            ['Pending Payment', 'Confirmed'].includes(order.orderStatus) && (
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={handleCancel}
+                className="px-5 py-2.5 rounded-xl border border-stone-300 hover:bg-stone-100 text-stone-700 text-xs font-semibold disabled:opacity-50"
+              >
+                {cancelling ? 'Cancelling...' : 'Cancel Order'}
+              </button>
+            )}
+        </div>
       </div>
 
       {/* Visual Order Progress Timeline (Section 8) */}
@@ -573,7 +628,7 @@ export const OrderDetailsPage: React.FC = () => {
                 <p className="font-semibold text-[#14281D]">Refund History</p>
                 {refunds.map((r) => (
                   <p key={r.refundId} className="font-mono text-[11px] text-stone-600">
-                    {r.razorpayRefundId}: ₹{r.amount} ({r.status})
+                    ₹{r.amount}: {{ PENDING: 'in progress', PROCESSED: 'completed', FAILED: 'failed' }[r.status]}
                   </p>
                 ))}
               </div>

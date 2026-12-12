@@ -1,12 +1,4 @@
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
-import {
-  auth,
-  db,
-  getAuthHeaders,
-  handleFirestoreError,
-  OperationType,
-  safeFetchJson,
-} from '../lib/firebase';
+import { getAuthHeaders, safeFetchJson } from '../lib/firebase';
 import {
   CreateOrderResponse,
   Order,
@@ -80,24 +72,6 @@ export const orderService = {
 
 
   async fetchMyOrders(): Promise<Order[]> {
-    if (auth.currentUser) {
-      try {
-        const q = query(
-          collection(db, 'orders'),
-          where('customerId', '==', auth.currentUser.uid)
-        );
-        const snap = await getDocs(q);
-        if (!snap.empty) {
-          const fsOrders = snap.docs.map((d) => d.data() as Order);
-          return fsOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-          handleFirestoreError(err, OperationType.LIST, 'orders');
-        }
-      }
-    }
-
     const headers = await getAuthHeaders();
     const { ok, data } = await safeFetchJson<any>('/api/orders', { headers });
     if (!ok) {
@@ -111,42 +85,15 @@ export const orderService = {
     payment?: PaymentRecord;
     refunds: RefundRecord[];
   }> {
-    try {
-      const headers = await getAuthHeaders();
-      const { ok, data } = await safeFetchJson<any>(
-        `/api/orders/${encodeURIComponent(orderId)}`,
-        { headers }
-      );
-      if (ok && data?.order) {
-        return data;
-      }
-    } catch {
-      // Fallback to direct Firestore read if backend endpoint is unreachable
+    const headers = await getAuthHeaders();
+    const { ok, data } = await safeFetchJson<any>(
+      `/api/orders/${encodeURIComponent(orderId)}`,
+      { headers }
+    );
+    if (!ok || !data?.order) {
+      throw new Error(data?.error || 'Failed to load order details');
     }
-
-    if (auth.currentUser) {
-      try {
-        const orderSnap = await getDoc(doc(db, 'orders', orderId));
-        if (orderSnap.exists()) {
-          const order = orderSnap.data() as Order;
-          const payQuery = query(
-            collection(db, 'payments'),
-            where('customerId', '==', auth.currentUser.uid)
-          );
-          const paySnap = await getDocs(payQuery);
-          const payment = paySnap.docs
-            .map((d) => d.data() as PaymentRecord)
-            .find((p) => p.localOrderId === orderId);
-          return { order, payment, refunds: [] };
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-          handleFirestoreError(err, OperationType.GET, `orders/${orderId}`);
-        }
-      }
-    }
-
-    throw new Error('Failed to load order details');
+    return data;
   },
 
   async refreshPaymentStatus(orderId: string): Promise<{
@@ -164,7 +111,7 @@ export const orderService = {
         return data;
       }
     } catch {
-      // Fallback to direct Firestore read
+      // Fall back to the plain order lookup below
     }
 
     return this.fetchOrderDetails(orderId);
@@ -207,6 +154,25 @@ export const orderService = {
     );
     if (!ok) {
       throw new Error(data?.error || 'Failed to update order status');
+    }
+    return data.order;
+  },
+
+  async updateDeliveryDetails(
+    orderId: string,
+    payload: { customerDetails: OrderCustomerDetails; deliveryAddress: OrderDeliveryAddress }
+  ): Promise<Order> {
+    const headers = await getAuthHeaders();
+    const { ok, data } = await safeFetchJson<any>(
+      `/api/admin/orders/${encodeURIComponent(orderId)}/delivery`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
+    if (!ok) {
+      throw new Error(data?.error || 'Failed to update delivery details');
     }
     return data.order;
   },

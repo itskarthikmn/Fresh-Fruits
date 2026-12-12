@@ -1,47 +1,22 @@
-import { collection, doc, getDocs, setDoc } from 'firebase/firestore';
 import { SEED_CATEGORIES, SEED_PRODUCTS } from '../data/seedProducts';
-import {
-  auth,
-  db,
-  getAuthHeaders,
-  handleFirestoreError,
-  OperationType,
-  safeFetchJson,
-} from '../lib/firebase';
+import { getAuthHeaders, safeFetchJson } from '../lib/firebase';
 import { CategoryItem, FruitCategoryName, Product } from '../types';
 
 export type SortOption = 'featured' | 'price-asc' | 'price-desc' | 'name-asc' | 'stock-desc';
 
 export const productService = {
+  /** Catalogue from the backend (GET /api/products); built-in seed list only if it is unreachable. */
   async fetchCatalogue(): Promise<{ products: Product[]; categories: CategoryItem[] }> {
     try {
-      const [prodSnap, catSnap] = await Promise.all([
-        getDocs(collection(db, 'products')),
-        getDocs(collection(db, 'categories')),
-      ]);
-      if (!prodSnap.empty) {
-        const products = prodSnap.docs.map((d) => d.data() as Product);
-        const categories = !catSnap.empty
-          ? catSnap.docs.map((d) => d.data() as CategoryItem)
-          : SEED_CATEGORIES;
-        return { products, categories };
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-        handleFirestoreError(err, OperationType.LIST, 'products');
-      }
-    }
-
-    try {
       const { ok, data } = await safeFetchJson<any>('/api/products');
-      if (ok && data) {
+      if (ok && Array.isArray(data?.products)) {
         return {
-          products: data.products || SEED_PRODUCTS,
-          categories: data.categories || SEED_CATEGORIES,
+          products: data.products,
+          categories: Array.isArray(data.categories) && data.categories.length ? data.categories : SEED_CATEGORIES,
         };
       }
     } catch {
-      // Fallback to seeded catalogue if backend is unreachable
+      // Fall through to the seeded catalogue if the backend is unreachable.
     }
     return { products: SEED_PRODUCTS, categories: SEED_CATEGORIES };
   },
@@ -159,24 +134,6 @@ export const productService = {
     }
   },
 
-  async seedFirestoreCatalogueIfAdmin(_isAdmin?: boolean): Promise<void> {
-    if (!auth.currentUser) return;
-    try {
-      const snap = await getDocs(collection(db, 'products'));
-      if (snap.empty) {
-        for (const cat of SEED_CATEGORIES) {
-          await setDoc(doc(db, 'categories', cat.id), cat);
-        }
-        for (const prod of SEED_PRODUCTS) {
-          await setDoc(doc(db, 'products', prod.id), prod);
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
-        handleFirestoreError(err, OperationType.CREATE, 'products');
-      }
-    }
-  },
 };
 
 export const inventoryService = {

@@ -66,7 +66,7 @@ export const PaymentResultPage: React.FC = () => {
       <div className="max-w-2xl mx-auto px-4 py-20 text-center space-y-3">
         <div className="w-10 h-10 rounded-full border-2 border-[#1B4332] border-t-transparent animate-spin mx-auto" />
         <p className="text-sm font-medium text-stone-600">
-          Verifying payment status with FreshBasket server...
+          Verifying payment status with FreshFruits server...
         </p>
       </div>
     );

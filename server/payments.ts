@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { DocumentReference, Firestore, Transaction } from 'firebase-admin/firestore';
 import type { Order, PaymentRecord, Product } from '../src/types.ts';
 import { CURRENCY } from './config.ts';
+import { sendOrderEmail } from './email.ts';
 import { HttpError } from './http.ts';
 import { toPaise } from './pricing.ts';
 import { getRazorpayClient } from './razorpay.ts';
@@ -151,12 +152,14 @@ export async function markOrderPaid(
 
     // Reads first (Firestore transactions require all reads before writes).
     const productRefs = order.items.map((line) => db.collection('products').doc(line.productId));
-    const productSnaps = order.stockDeducted || productRefs.length === 0
-      ? []
-      : await tx.getAll(...productRefs);
+    // A payment that arrives after the order was cancelled must not take stock; it needs a refund.
+    const cancelled = order.orderStatus === 'Cancelled';
+    const deductStock = !order.stockDeducted && !cancelled;
+    const productSnaps = deductStock && productRefs.length > 0 ? await tx.getAll(...productRefs) : [];
+    const stockDeductions: Record<string, number> = {};
 
     const now = new Date().toISOString();
-    if (!order.stockDeducted) {
+    if (deductStock) {
       productSnaps.forEach((snap, idx) => {
         if (!snap.exists) return;
         const product = snap.data() as Product;
@@ -167,7 +170,9 @@ export async function markOrderPaid(
             `[payments] stock for ${product.id} is ${product.stock} but paid order ${orderId} needs ${qty}`
           );
         }
-        tx.update(snap.ref, { stock: Math.max(0, product.stock - qty), updatedAt: now });
+        const taken = Math.min(qty, Math.max(0, product.stock));
+        stockDeductions[product.id] = taken;
+        tx.update(snap.ref, { stock: product.stock - taken, updatedAt: now });
       });
     }
 
@@ -180,7 +185,8 @@ export async function markOrderPaid(
           : order.orderStatus,
       razorpayPaymentId,
       paidAt: now,
-      stockDeducted: true,
+      stockDeducted: order.stockDeducted || deductStock,
+      ...(deductStock ? { stockDeductions } : {}),
       updatedAt: now,
     };
     tx.set(orderRef, updatedOrder);
@@ -203,6 +209,11 @@ export async function markOrderPaid(
   // Logged after commit: the transaction body may run several times under contention.
   if (!result.alreadyPaid) {
     console.log(`[payments] order ${orderId} marked paid (${razorpayPaymentId}) via ${source}`);
+    if (result.order.orderStatus === 'Cancelled') {
+      console.warn(`[payments] order ${orderId} was paid after it was cancelled; refund it from the admin page`);
+    } else {
+      sendOrderEmail('confirmed', result.order);
+    }
   }
   return result;
 }
@@ -227,7 +238,7 @@ export async function markPaymentFailed(
     const updatedOrder: Order = {
       ...order,
       paymentStatus: 'FAILED',
-      orderStatus: 'Pending Payment',
+      orderStatus: order.orderStatus === 'Cancelled' ? 'Cancelled' : 'Pending Payment',
       updatedAt: now,
     };
     tx.set(orderRef, updatedOrder);

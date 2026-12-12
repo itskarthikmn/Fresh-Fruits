@@ -11,7 +11,9 @@ import {
   Truck,
 } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
+import { ProductReviews } from '../components/ProductReviews';
 import { ResilientFruitImage } from '../components/ResilientFruitImage';
+import { WishlistButton } from '../components/WishlistButton';
 import { useStore } from '../context/StoreContext';
 import { inventoryService } from '../services/productService';
 
@@ -100,9 +102,12 @@ export const ProductDetailsPage: React.FC = () => {
               </span>
             </div>
 
-            <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#14281D]">
-              {product.name}
-            </h1>
+            <div className="flex items-start justify-between gap-4">
+              <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#14281D]">
+                {product.name}
+              </h1>
+              <WishlistButton productId={product.id} productName={product.name} />
+            </div>
 
             <div className="flex items-baseline gap-3 pt-2">
               <span className="font-mono text-3xl font-bold text-[#14281D] tabular-nums">
@@ -195,6 +200,8 @@ export const ProductDetailsPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <ProductReviews productId={product.id} />
 
       {/* Related Products */}
       <div className="space-y-6 pt-6 border-t border-stone-200">

@@ -1,8 +1,8 @@
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { Cart, CartItem, Product } from '../types';
+import { auth, getAuthHeaders, safeFetchJson } from '../lib/firebase';
+import { couponDiscount } from '../lib/coupons';
+import { CartItem, Coupon, Product } from '../types';
 
-const LOCAL_CART_KEY = 'freshbasket_guest_cart_v1';
+const LOCAL_CART_KEY = 'freshfruits_guest_cart_v1';
 
 export const cartService = {
   loadLocalCart(): CartItem[] {
@@ -24,50 +24,45 @@ export const cartService = {
     }
   },
 
+  /** Signed-in cart, read through the backend (GET /api/cart). Falls back to the local copy. */
   async loadUserCart(userId: string): Promise<CartItem[]> {
-    const path = `carts/${userId}`;
+    if (!auth.currentUser || auth.currentUser.uid !== userId) return this.loadLocalCart();
     try {
-      const snap = await getDoc(doc(db, 'carts', userId));
-      if (snap.exists()) {
-        const data = snap.data() as Cart;
-        return Array.isArray(data.items) ? data.items : [];
-      }
-      return [];
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('Missing or insufficient permissions')) {
-        handleFirestoreError(error, OperationType.GET, path);
-      }
-      return this.loadLocalCart();
+      const headers = await getAuthHeaders();
+      const { ok, data } = await safeFetchJson<{ items?: CartItem[] }>('/api/cart', { headers });
+      if (ok && Array.isArray(data?.items)) return data.items;
+    } catch {
+      // Backend unreachable: keep shopping with the device copy.
     }
+    return this.loadLocalCart();
   },
 
+  /** Saves locally right away, then to the backend (PUT /api/cart), which validates the items. */
   async saveUserCart(userId: string, items: CartItem[]): Promise<void> {
     const boundedItems = items.slice(0, 50).map((item) => ({
       productId: String(item.productId).slice(0, 128),
-      quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+      quantity: Math.min(100, Math.max(1, Math.round(Number(item.quantity) || 1))),
     }));
     this.saveLocalCart(boundedItems);
     if (!auth.currentUser || auth.currentUser.uid !== userId) return;
 
-    const path = `carts/${userId}`;
-    const payload: Cart = {
-      userId,
-      items: boundedItems,
-      updatedAt: new Date().toISOString(),
-    };
     try {
-      await setDoc(doc(db, 'carts', userId), payload);
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('Missing or insufficient permissions')) {
-        handleFirestoreError(error, OperationType.WRITE, path);
-      }
+      const headers = await getAuthHeaders();
+      const { ok, data } = await safeFetchJson<any>('/api/cart', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ items: boundedItems }),
+      });
+      if (!ok) console.warn('[cart] could not save cart:', data?.error || 'unknown error');
+    } catch {
+      // Offline: the local copy is kept and synced on the next change.
     }
   },
 
   calculateCartSummary(
     cartItems: CartItem[],
     products: Product[],
-    couponCode = ''
+    coupon: Coupon | null = null
   ): {
     detailedItems: Array<{
       product: Product;
@@ -114,13 +109,7 @@ export const cartService = {
 
     const subtotal = detailedItems.reduce((sum, entry) => sum + entry.lineTotal, 0);
     const deliveryFee = 0; // Free delivery on all orders (must match server/pricing.ts).
-    let discount = 0;
-    const normalizedCode = couponCode.trim().toUpperCase();
-    if (normalizedCode === 'FRESH10' && subtotal >= 300) {
-      discount = Math.round(subtotal * 0.1);
-    } else if (normalizedCode === 'ORCHARD50' && subtotal >= 500) {
-      discount = 50;
-    }
+    const discount = couponDiscount(coupon, subtotal);
 
     const totalAmount = subtotal > 0 ? Math.max(1, subtotal + deliveryFee - discount) : 0;
     const totalItemsCount = detailedItems.reduce((sum, entry) => sum + entry.quantity, 0);

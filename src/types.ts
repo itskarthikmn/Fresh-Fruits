@@ -47,6 +47,37 @@ export interface Product {
   origin: string;
   createdAt: string;
   updatedAt: string;
+  /** Review totals, maintained by the server. Average = ratingSum / ratingCount. */
+  ratingCount?: number;
+  ratingSum?: number;
+}
+
+export interface Coupon {
+  code: string;
+  type: 'percent' | 'flat';
+  /** Percent (1-100) or rupees. */
+  value: number;
+  minSubtotal: number;
+  /** Cap in rupees for percent coupons; 0 = no cap. */
+  maxDiscount: number;
+  active: boolean;
+  /** ISO timestamp, or '' for no expiry. */
+  expiresAt: string;
+}
+
+export interface Review {
+  reviewId: string;
+  productId: string;
+  customerName: string;
+  rating: number;
+  comment: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoreSettings {
+  /** PIN code prefixes the shop delivers to (e.g. "560"). Empty = everywhere in India. */
+  deliveryPinPrefixes: string[];
 }
 
 export interface CartItem {
@@ -127,6 +158,16 @@ export interface Order {
   razorpayPaymentId?: string;
   paidAt?: string;
   stockDeducted?: boolean;
+  /** Units actually taken from stock per product (less than ordered if stock ran out). */
+  stockDeductions?: Record<string, number>;
+  /** True once a cancellation/refund put the stock back. */
+  stockRestored?: boolean;
+  couponCode?: string;
+  cancelledAt?: string;
+  cancelledBy?: 'customer' | 'admin';
+  /** Set when an admin edits the customer/delivery details after checkout. */
+  deliveryUpdatedAt?: string;
+  deliveryUpdatedBy?: string;
 }
 
 export interface PaymentRecord {
@@ -155,6 +196,11 @@ export interface RefundRecord {
   reason: string;
   status: 'PENDING' | 'PROCESSED' | 'FAILED';
   createdAt: string;
+  updatedAt?: string;
+  /** Order status to go back to if the refund fails. */
+  previousOrderStatus?: OrderStatus;
+  /** Set when the refund comes from a customer cancelling the order. */
+  cancelledBy?: 'customer';
 }
 
 export interface WebhookEventRecord {

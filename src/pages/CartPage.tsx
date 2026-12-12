@@ -11,32 +11,39 @@ import {
 } from 'lucide-react';
 import { ResilientFruitImage } from '../components/ResilientFruitImage';
 import { useStore } from '../context/StoreContext';
+import { describeCoupon } from '../lib/coupons';
 
 export const CartPage: React.FC = () => {
   const {
     cartSummary,
-    couponCode,
-    setCouponCode,
+    coupon,
+    applyCoupon,
+    removeCoupon,
     updateQuantity,
     removeFromCart,
     clearCart,
     showToast,
   } = useStore();
   const navigate = useNavigate();
-  const [couponInput, setCouponInput] = useState(couponCode);
+  const [couponInput, setCouponInput] = useState(coupon?.code || '');
+  const [applying, setApplying] = useState(false);
 
-  const handleApplyCoupon = (e: React.FormEvent) => {
+  const handleApplyCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
-    const normalized = couponInput.trim().toUpperCase();
-    if (!normalized) {
-      setCouponCode('');
+    if (!couponInput.trim()) {
+      removeCoupon();
       return;
     }
-    if (normalized === 'FRESH10' || normalized === 'WELCOME50') {
-      setCouponCode(normalized);
-      showToast(`Coupon ${normalized} applied!`, 'success');
-    } else {
-      showToast('Invalid coupon code. Try FRESH10 or WELCOME50.', 'error');
+    setApplying(true);
+    try {
+      const applied = await applyCoupon(couponInput);
+      setCouponInput(applied.code);
+      showToast(`Coupon ${applied.code}: ${describeCoupon(applied)}.`, 'success');
+    } catch (err: any) {
+      removeCoupon();
+      showToast(err.message || 'This coupon could not be checked.', 'error');
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -186,8 +193,7 @@ export const CartPage: React.FC = () => {
           {/* Coupon Form */}
           <form onSubmit={handleApplyCoupon} className="space-y-2">
             <label className="block text-xs font-semibold text-stone-600">
-              Promo Code (Try <span className="font-mono text-[#1B4332]">FRESH10</span> or{' '}
-              <span className="font-mono text-[#1B4332]">WELCOME50</span>)
+              Promo Code
             </label>
             <div className="flex gap-2">
               <div className="relative flex-1">
@@ -202,11 +208,29 @@ export const CartPage: React.FC = () => {
               </div>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold transition-colors"
+                disabled={applying}
+                className="px-4 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold transition-colors disabled:opacity-50"
               >
-                Apply
+                {applying ? 'Checking...' : 'Apply'}
               </button>
             </div>
+            {coupon && (
+              <p className="text-xs text-stone-600">
+                <b className="font-mono">{coupon.code}</b>: {describeCoupon(coupon)}.
+                {cartSummary.subtotal < coupon.minSubtotal &&
+                  ` Add ₹${coupon.minSubtotal - cartSummary.subtotal} more to use it.`}{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeCoupon();
+                    setCouponInput('');
+                  }}
+                  className="underline font-semibold"
+                >
+                  Remove
+                </button>
+              </p>
+            )}
           </form>
 
           <div className="space-y-3 pt-4 border-t border-stone-200 text-sm">
@@ -223,7 +247,7 @@ export const CartPage: React.FC = () => {
               </span>
             </div>
             <div className="flex justify-between text-stone-600">
-              <span>Discount {couponCode ? `(${couponCode})` : ''}</span>
+              <span>Discount {coupon ? `(${coupon.code})` : ''}</span>
               <span className="font-mono font-semibold text-[#2D6A4F] tabular-nums">
                 -₹{cartSummary.discount}
               </span>

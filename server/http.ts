@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 
 /** An error whose message is safe to return to the client. */
@@ -76,3 +77,10 @@ export function requireString(
 }
 
 export const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function newId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto
+    .randomBytes(3)
+    .toString('hex')
+    .toUpperCase()}`;
+}

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { orderService } from '../services/orderService';
+import { shopService } from '../services/shopService';
 import { CreateOrderResponse } from '../types';
 
 declare global {
@@ -18,7 +19,7 @@ declare global {
   }
 }
 
-const CHECKOUT_DRAFT_KEY = 'freshbasket_checkout_draft_v1';
+const CHECKOUT_DRAFT_KEY = 'freshfruits_checkout_draft_v1';
 
 interface CheckoutDraft {
   uid: string;
@@ -50,7 +51,7 @@ export const CheckoutPage: React.FC = () => {
     firebaseUser,
     userProfile,
     cartSummary,
-    couponCode,
+    coupon,
     clearCart,
     refreshCatalogue,
     saveProfile,
@@ -75,6 +76,21 @@ export const CheckoutPage: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeOrderSession, setActiveOrderSession] = useState<CreateOrderResponse | null>(null);
   const submitLockRef = useRef(false);
+
+  // Tell the customer early if we do not deliver to their PIN code. The server checks again.
+  const [undeliverablePin, setUndeliverablePin] = useState('');
+  useEffect(() => {
+    const pin = pinCode.trim();
+    if (!/^[1-9]\d{5}$/.test(pin)) return;
+    const timer = setTimeout(() => {
+      shopService
+        .checkDelivery(pin)
+        .then((ok) => setUndeliverablePin(ok ? '' : pin))
+        .catch(() => {});
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [pinCode]);
+  const pinNotServed = undeliverablePin !== '' && undeliverablePin === pinCode.trim();
 
   // Restore session draft on page refresh during checkout
   useEffect(() => {
@@ -168,7 +184,7 @@ export const CheckoutPage: React.FC = () => {
             Sign In to Complete Checkout
           </h1>
           <p className="text-sm text-stone-600">
-            Please sign in or create a FreshBasket customer account so we can save your order
+            Please sign in or create a FreshFruits customer account so we can save your order
             history and verify your Razorpay payment.
           </p>
           <div className="flex flex-col sm:flex-row gap-3 justify-center pt-2">
@@ -235,8 +251,11 @@ export const CheckoutPage: React.FC = () => {
     if (cleanState.length < 2) {
       return 'Please enter a valid delivery state.';
     }
-    if (!/^\d{6}$/.test(cleanPin)) {
+    if (!/^[1-9]\d{5}$/.test(cleanPin)) {
       return 'Please enter a valid 6-digit postal PIN code (e.g., 560038).';
+    }
+    if (pinNotServed) {
+      return `Sorry, we do not deliver to PIN code ${cleanPin} yet.`;
     }
     return null;
   };
@@ -335,7 +354,7 @@ export const CheckoutPage: React.FC = () => {
           pinCode: pinCode.trim(),
           instructions: instructions.trim(),
         },
-        couponCode,
+        couponCode: coupon?.code,
         clientExpectedSubtotal: cartSummary.subtotal,
         existingOrderId: existingPendingOrderId,
         idempotencyKey,
@@ -361,7 +380,7 @@ export const CheckoutPage: React.FC = () => {
         key: orderResp.razorpayOrder.keyId,
         amount: orderResp.razorpayOrder.amount,
         currency: orderResp.razorpayOrder.currency,
-        name: 'FreshBasket',
+        name: 'FreshFruits',
         description: `Fresh Fruit Order ${orderResp.order.orderId}`,
         order_id: orderResp.razorpayOrder.id,
         prefill: {
@@ -567,6 +586,11 @@ export const CheckoutPage: React.FC = () => {
                 placeholder="560038"
                 className="w-full px-3.5 py-2.5 text-sm border border-stone-300 rounded-xl focus:outline-none focus:border-[#1B4332] font-mono"
               />
+              {pinNotServed && (
+                <p role="alert" className="mt-1.5 text-xs text-red-700">
+                  Sorry, we do not deliver to this PIN code yet.
+                </p>
+              )}
             </div>
 
             <div className="sm:col-span-2">
@@ -648,7 +672,7 @@ export const CheckoutPage: React.FC = () => {
           <div className="space-y-3">
             <button
               type="submit"
-              disabled={processing || !cartSummary.canCheckout}
+              disabled={processing || !cartSummary.canCheckout || pinNotServed}
               className="w-full py-4 px-6 rounded-xl bg-[#1B4332] hover:bg-[#143325] text-white font-semibold text-base flex items-center justify-center gap-2 transition-colors shadow-xs disabled:opacity-50"
             >
               <Lock className="w-4 h-4" />

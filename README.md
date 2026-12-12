@@ -1,4 +1,4 @@
-# FreshBasket – Fresh Fruit E-Commerce
+# FreshFruits – Fresh Fruit E-Commerce
 
 React + TypeScript + Tailwind (Vite) frontend, Express + TypeScript API, Firebase Authentication,
 Cloud Firestore (`fresh-fruits-23`, database `(default)`, asia-south1) and Razorpay Standard Checkout.
@@ -33,10 +33,47 @@ everything else except `/assets/*` and `/images/*` → `index.html`. Unknown `/a
 There is no simulated payment path. If Razorpay or Firebase credentials are missing, the API returns
 JSON `503 SERVER_NOT_CONFIGURED`.
 
+The browser uses Firebase only for sign-in. Catalogue, cart (`GET`/`PUT /api/cart`), profile and
+orders all go through the API; the client never reads or writes Firestore directly.
+
+### Cancellations, refunds and stock
+
+- Customers can cancel until packing starts. A paid order is refunded in full automatically.
+- Stock goes back once, when an order in Confirmed/Preparing is cancelled or fully refunded.
+  Partial refunds and refunds after dispatch do not change stock.
+- `refund.processed` / `refund.failed` webhooks finish pending refunds. If Razorpay does not answer
+  in time the refund stays Pending (never sent twice) until the webhook or **Check status**.
+
+Uploaded photos live in Firestore (`productImages`) because Firebase Storage needs a billing account.
+Shop contact details for the footer and policy pages are in `src/lib/storeInfo.ts`.
+
 ### Admin access
 
 Admin = the verified bootstrap email in `server/config.ts` (same as `firestore.rules`) **or** a verified
 user with an `admins/{uid}` document. Create those documents in the Firebase console.
+
+### Running the shop (owner guide)
+
+Sign in at `/login` with the admin account (its email must be verified; Google sign-in counts),
+then open **Admin** in the navbar or go to `/admin`.
+
+| Task | Where | Notes |
+| --- | --- | --- |
+| Sales, pending orders, low stock | `/admin` (Overview) | Revenue counts only verified payments, minus refunds. Low stock = 20 or fewer units. |
+| Add / edit / delete products, change price or stock | `/admin/products` | Untick **Enabled** to hide a product without deleting it. **Upload photo** resizes and stores a picture. |
+| See full delivery address, phone, items | `/admin/orders` → **Details** | |
+| Correct a customer's address / phone | `/admin/orders` → **Edit delivery** | Not possible once Delivered, Cancelled or refunded. |
+| Move an order along | `/admin/orders` → status dropdown | Confirmed → Preparing → Out for Delivery → Delivered (or Cancelled). Only paid orders can be fulfilled. |
+| Refund a payment (full or partial) | `/admin/payments` → **Issue Refund** | Refunds go back through Razorpay. When an admin cancels an order, refund it here too. **Check status** re-checks a pending refund. |
+| Coupons | `/admin/coupons` | Percent or rupees off, minimum order, cap, expiry. |
+| Where you deliver | `/admin/delivery` | PIN codes or prefixes (`560`). Empty = all India. |
+| Remove a review | `/admin/reviews` | |
+| Customers | `/admin/customers` | |
+| Add another admin | Firebase console → Firestore → create `admins/{their uid}` | Their uid is under Authentication → Users. |
+
+Admin API (all need an admin ID token): `POST/PUT/DELETE /api/admin/products[/:id]`,
+`GET /api/admin/overview`, `GET /api/admin/orders`, `PATCH /api/admin/orders/:id/status`,
+`PATCH /api/admin/orders/:id/delivery`, `POST /api/payments/:paymentId/refund`.
 
 ## Environment variables (Vercel → Settings → Environment Variables → Production)
 
@@ -46,12 +83,13 @@ user with an `admins/{uid}` document. Create those documents in the Firebase con
 | `RAZORPAY_KEY_ID` | yes | `rzp_test_…` (Test Mode) |
 | `RAZORPAY_KEY_SECRET` | yes | Razorpay key secret |
 | `RAZORPAY_WEBHOOK_SECRET` | yes | Secret configured on the Razorpay webhook |
+| `GMAIL_USER`, `GMAIL_APP_PASSWORD` | no | Gmail address and Google app password for order emails |
 
 All are server-only — never prefix them with `VITE_`. See `.env.example`. After deploying, check
 `GET /api/health`: it reports which pieces are configured without revealing values.
 
 Razorpay webhook: URL `https://<your-domain>/api/payments/webhook`, events `payment.captured`,
-`payment.failed`, `order.paid`.
+`payment.failed`, `order.paid`, `refund.processed`, `refund.failed`.
 
 Firebase Authentication → Settings → Authorized domains must include your Vercel domain.
 
@@ -60,6 +98,8 @@ Firebase Authentication → Settings → Authorized domains must include your Ve
 ```bash
 npm ci                 # install from package-lock.json
 npm run dev            # local dev server (needs .env)
+npm run dev:local      # local dev on Firebase emulators, no .env needed (Java 11+)
+npm run seed:local     # in a second terminal: test accounts + sample orders for dev:local
 npm run typecheck      # tsc --noEmit
 npm run build          # production frontend build
 npm test               # unit + API tests (emulator suite skips unless emulators run)

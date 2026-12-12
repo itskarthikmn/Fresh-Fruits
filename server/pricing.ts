@@ -1,20 +1,17 @@
-import type { Product } from '../src/types.ts';
+import { couponDiscount } from '../src/lib/coupons.ts';
+import type { Coupon, Product } from '../src/types.ts';
 
 /** Server-authoritative pricing. Must match cartService.calculateCartSummary on the client. */
 export function calculateServerPricing(
   items: Array<{ product: Product; quantity: number }>,
-  couponCode?: string
+  coupon?: Coupon | null
 ) {
   const subtotal = items.reduce((sum, entry) => sum + entry.product.price * entry.quantity, 0);
   const deliveryFee = 0; // Free delivery on all orders.
-  let discount = 0;
-  const normalizedCode = (couponCode || '').trim().toUpperCase();
-  if (normalizedCode === 'FRESH10' && subtotal >= 300) {
-    discount = Math.round(subtotal * 0.1);
-  } else if (normalizedCode === 'ORCHARD50' && subtotal >= 500) {
-    discount = 50;
-  }
-  const totalAmount = Math.max(1, subtotal + deliveryFee - discount);
+  const discount = couponDiscount(coupon, subtotal);
+  // Nothing purchasable -> nothing to pay (matches the client). Otherwise never below ₹1,
+  // Razorpay's minimum order amount.
+  const totalAmount = subtotal > 0 ? Math.max(1, subtotal + deliveryFee - discount) : 0;
   return { subtotal, deliveryFee, discount, totalAmount };
 }
 

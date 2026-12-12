@@ -1,4 +1,4 @@
-# FreshBasket Firestore Security Specification (Phase 0 TDD)
+# FreshFruits Firestore Security Specification (Phase 0 TDD)
 
 ## 1. Data Invariants
 1. **Default Deny**: All paths not explicitly matched in `firestore.rules` are denied for both `read` and `write`.

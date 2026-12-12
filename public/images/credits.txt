@@ -1,4 +1,4 @@
-FreshBasket product photo credits
+FreshFruits product photo credits
 
 Photos from Wikimedia Commons are used under the licenses listed below.
 Images were cropped and resized for the web.
@@ -13,4 +13,4 @@ pineapple.jpg: "Pineapple fruit 2.jpg" by Wilfredor, CC0, https://commons.wikime
 papaya.jpg: "Papaya cut half.jpg" by Maksym Kozlenko, CC BY-SA 4.0, https://commons.wikimedia.org/wiki/File:Papaya_cut_half.jpg
 
 kashmir-apples.jpg, nagpur-oranges.jpg, fresh-strawberries.jpg, alphonso-mangoes.jpg and hero-fruit-assortment.jpg
-are original FreshBasket project images.
+are original FreshFruits project images.

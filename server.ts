@@ -13,6 +13,12 @@ async function startServer() {
   host.use(app);
 
   if (!isProduction) {
+    // Under `npm run dev:local` the Firebase CLI sets FIREBASE_AUTH_EMULATOR_HOST for this process;
+    // hand it to the browser bundle so sign-in also uses the emulator.
+    if (process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+      process.env.VITE_FIREBASE_AUTH_EMULATOR_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+      console.log(`Using Firebase emulators: auth ${process.env.FIREBASE_AUTH_EMULATOR_HOST}, firestore ${process.env.FIRESTORE_EMULATOR_HOST}`);
+    }
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
     host.use(vite.middlewares);
@@ -23,7 +29,7 @@ async function startServer() {
   }
 
   host.listen(PORT, () => {
-    console.log(`FreshBasket ${isProduction ? 'production' : 'dev'} server on http://localhost:${PORT}`);
+    console.log(`FreshFruits ${isProduction ? 'production' : 'dev'} server on http://localhost:${PORT}`);
   });
 }
 

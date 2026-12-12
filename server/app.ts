@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import type {
   CategoryItem,
   Order,
@@ -11,16 +11,17 @@ import type {
   UserProfile,
   WebhookEventRecord,
 } from '../src/types.ts';
+import { requireAdmin, requireAuth, type AuthedRequest } from './auth.ts';
 import { ensureCatalogue } from './catalogue.ts';
 import { CURRENCY } from './config.ts';
+import { loadCoupon } from './coupons.ts';
+import { isEmailConfigured, sendOrderEmail } from './email.ts';
 import {
   getDb,
   getFirebaseStatus,
-  isAdminUser,
-  verifyIdToken,
   type VerifiedUser,
 } from './firebaseAdmin.ts';
-import { asyncHandler, HttpError, ID_PATTERN, rateLimit, requireString } from './http.ts';
+import { asyncHandler, HttpError, ID_PATTERN, newId, rateLimit, requireString } from './http.ts';
 import {
   assertGatewayPaymentMatchesOrder,
   markOrderPaid,
@@ -32,6 +33,7 @@ import {
   type GatewayOrder,
   type GatewayPayment,
 } from './payments.ts';
+import { prepareRestock } from './inventory.ts';
 import { calculateServerPricing, toPaise } from './pricing.ts';
 import {
   getRazorpayClient,
@@ -40,10 +42,9 @@ import {
   verifyPaymentSignature,
   verifyWebhookSignature,
 } from './razorpay.ts';
-
-interface AuthedRequest extends Request {
-  authUser?: VerifiedUser & { isAdmin: boolean };
-}
+import { issueRefund, settleRefundFromWebhook, syncRefund, type GatewayRefund } from './refunds.ts';
+import { isDeliverable, loadSettings, PIN_PATTERN } from './settings.ts';
+import { shopRoutes } from './shopRoutes.ts';
 
 const PRODUCT_CATEGORIES: Product['category'][] = [
   'Apples',
@@ -75,7 +76,8 @@ const ALLOWED_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   'Out for Delivery': ['Delivered'],
   Delivered: [],
   Cancelled: [],
-  'Refund Processing': ['Refunded'],
+  // Only a confirmed Razorpay refund may move an order out of this state.
+  'Refund Processing': [],
   Refunded: [],
 };
 
@@ -85,41 +87,9 @@ const REUSABLE_PAYMENT_STATES = new Set(['PENDING', 'FAILED']);
 /** Max time one request may hold a checkout session (function maxDuration is 30s). */
 const CHECKOUT_LEASE_MS = 45_000;
 
-function newId(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto
-    .randomBytes(3)
-    .toString('hex')
-    .toUpperCase()}`;
-}
-
 function sanitizeText(value: unknown, max: number): string {
   return String(value ?? '').trim().slice(0, max);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Auth middleware
-// ---------------------------------------------------------------------------------------------
-
-const requireAuth = asyncHandler<AuthedRequest>(async (req, _res, next) => {
-  const header = String(req.headers.authorization || '');
-  if (!header.startsWith('Bearer ') || header.length < 20) {
-    throw new HttpError(401, 'AUTH_REQUIRED', 'Authentication required. Please sign in.');
-  }
-  const user = await verifyIdToken(header.slice(7).trim());
-  req.authUser = { ...user, isAdmin: await isAdminUser(user) };
-  next();
-});
-
-const requireAdmin = [
-  requireAuth,
-  (req: AuthedRequest, _res: Response, next: NextFunction) => {
-    if (!req.authUser?.isAdmin) {
-      next(new HttpError(403, 'FORBIDDEN', 'Administrator privileges are required.'));
-      return;
-    }
-    next();
-  },
-];
 
 function assertOrderAccess(order: Order, user: AuthedRequest['authUser']): void {
   if (!user || (order.customerId !== user.uid && !user.isAdmin)) {
@@ -216,7 +186,25 @@ const handleRazorpayWebhook = asyncHandler(async (req, res) => {
   let summary = `${eventType} for ${razorpayOrderId || 'unknown order'}`;
 
   const handled = ['payment.captured', 'order.paid', 'payment.failed'];
-  if (!handled.includes(eventType)) {
+  const refundEvents = ['refund.created', 'refund.processed', 'refund.failed'];
+  if (refundEvents.includes(eventType)) {
+    const entity = (event?.payload?.refund?.entity || {}) as GatewayRefund;
+    // The event name decides the outcome; the embedded status can lag behind it.
+    const outcome = { 'refund.processed': 'processed', 'refund.failed': 'failed' }[eventType] || entity.status;
+    try {
+      const result = await settleRefundFromWebhook(db, { ...entity, status: String(outcome || 'pending') });
+      if (result) {
+        summary = `Refund ${result.refund.refundId} (₹${result.refund.amount}) is ${result.refund.status}.`;
+      } else {
+        status = 'IGNORED_UNKNOWN_ORDER';
+        summary = `${eventType} ${String(entity.id || '')}: refund was not created from this admin page.`;
+      }
+    } catch (err) {
+      if (!(err instanceof HttpError) || err.code !== 'REFUND_MISMATCH') throw err;
+      status = 'REJECTED_AMOUNT_MISMATCH';
+      summary = err.message;
+    }
+  } else if (!handled.includes(eventType)) {
     status = 'IGNORED_UNHANDLED_EVENT';
   } else {
     const orderSnap = razorpayOrderId
@@ -316,6 +304,7 @@ app.get('/api/health', (_req, res) => {
       configError: firebase.configError,
     },
     razorpay,
+    email: { configured: isEmailConfigured() },
     runtime: { node: process.version, vercel: Boolean(process.env.VERCEL) },
   });
 });
@@ -341,6 +330,8 @@ app.get(
     });
   })
 );
+
+app.use(shopRoutes);
 
 // --- Auth / profile --------------------------------------------------------------------------
 
@@ -371,7 +362,14 @@ const handleGetMe = asyncHandler<AuthedRequest>(async (req, res) => {
 
   if (!snap.exists) {
     profile = blankProfile(user, role, now);
-    await ref.set(profile);
+    try {
+      // create() never overwrites: a concurrent PUT /api/auth/profile (sign-up saves the chosen
+      // name at the same moment) must win over this blank default.
+      await ref.create(profile);
+    } catch (err: any) {
+      if (err?.code !== 6 /* ALREADY_EXISTS */) throw err;
+      profile = (await ref.get()).data() as UserProfile;
+    }
   } else {
     profile = snap.data() as UserProfile;
     // The role field is informational; authorization always uses isAdminUser(). Keep it honest
@@ -537,20 +535,25 @@ app.put(
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     if (!ID_PATTERN.test(id)) throw new HttpError(404, 'NOT_FOUND', 'Product not found.');
-    const ref = getDb().collection('products').doc(id);
-    const snap = await ref.get();
-    if (!snap.exists) throw new HttpError(404, 'NOT_FOUND', 'Product not found.');
-    const existing = snap.data() as Product;
+    const db = getDb();
+    const ref = db.collection('products').doc(id);
     const body = req.body || {};
-    const updated: Product = {
-      ...existing,
-      ...parseProductFields(body, existing),
-      imageUrl: body.imageUrl !== undefined ? validateImageUrl(body.imageUrl, existing.imageUrl) : existing.imageUrl,
-      id: existing.id,
-      createdAt: existing.createdAt,
-      updatedAt: new Date().toISOString(),
-    };
-    await ref.set(updated);
+    // Transaction: a review or a sale saved at the same moment must not be overwritten.
+    const updated = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HttpError(404, 'NOT_FOUND', 'Product not found.');
+      const existing = snap.data() as Product;
+      const next: Product = {
+        ...existing,
+        ...parseProductFields(body, existing),
+        imageUrl: body.imageUrl !== undefined ? validateImageUrl(body.imageUrl, existing.imageUrl) : existing.imageUrl,
+        id: existing.id,
+        createdAt: existing.createdAt,
+        updatedAt: new Date().toISOString(),
+      };
+      tx.set(ref, next);
+      return next;
+    });
     res.json({ product: updated });
   })
 );
@@ -632,11 +635,58 @@ app.post(
       }
       lines.push({ product, quantity: item.quantity });
     }
+    let coupon = null;
+    let couponError: string | null = null;
+    try {
+      coupon = await loadCoupon(getDb(), req.body?.couponCode);
+    } catch (err) {
+      if (!(err instanceof HttpError) || err.code !== 'COUPON_INVALID') throw err;
+      couponError = err.message;
+    }
     res.json({
-      ...calculateServerPricing(lines, req.body?.couponCode),
+      ...calculateServerPricing(lines, coupon),
+      couponError,
       stockIssues,
       canCheckout: lines.length > 0 && stockIssues.length === 0,
     });
+  })
+);
+
+// Saved cart for signed-in users (carts/{uid}). Only product ids + quantities are stored; prices
+// are always re-read from Firestore by /api/cart/calculate and checkout.
+function parseStoredCart(raw: unknown): Array<{ productId: string; quantity: number }> {
+  if (!Array.isArray(raw)) {
+    throw new HttpError(400, 'INVALID_INPUT', 'items must be an array.');
+  }
+  return raw.length === 0 ? [] : parseCartItems(raw).map(({ productId, quantity }) => ({ productId, quantity }));
+}
+
+app.get(
+  '/api/cart',
+  requireAuth,
+  asyncHandler<AuthedRequest>(async (req, res) => {
+    const snap = await getDb().collection('carts').doc(req.authUser!.uid).get();
+    const data = snap.exists ? snap.data() : null;
+    let items: Array<{ productId: string; quantity: number }> = [];
+    try {
+      items = parseStoredCart(data?.items ?? []);
+    } catch {
+      items = []; // a malformed legacy document must not break the cart page
+    }
+    res.json({ items, updatedAt: data?.updatedAt || null });
+  })
+);
+
+app.put(
+  '/api/cart',
+  rateLimit(120, 60_000),
+  requireAuth,
+  asyncHandler<AuthedRequest>(async (req, res) => {
+    const uid = req.authUser!.uid;
+    const items = parseStoredCart(req.body?.items);
+    const updatedAt = new Date().toISOString();
+    await getDb().collection('carts').doc(uid).set({ userId: uid, items, updatedAt });
+    res.json({ items, updatedAt });
   })
 );
 
@@ -656,7 +706,7 @@ function parseCheckoutContact(body: any) {
   const city = requireString(body?.deliveryAddress?.city, 'city', { min: 2, max: 80 });
   const state = requireString(body?.deliveryAddress?.state, 'state', { min: 2, max: 80 });
   const pinCode = String(body?.deliveryAddress?.pinCode || '').trim();
-  if (!/^\d{6}$/.test(pinCode)) {
+  if (!PIN_PATTERN.test(pinCode)) {
     throw new HttpError(400, 'INVALID_INPUT', 'Please enter a valid 6-digit Indian PIN code.');
   }
   const instructions = sanitizeText(body?.deliveryAddress?.instructions, 250);
@@ -684,6 +734,11 @@ const handleCreateCheckoutOrder = asyncHandler<AuthedRequest>(async (req, res) =
 
   const items = parseCartItems(body.items);
   const { customerDetails, deliveryAddress } = parseCheckoutContact(body);
+  if (!isDeliverable(await loadSettings(db), deliveryAddress.pinCode)) {
+    throw new HttpError(400, 'NOT_DELIVERABLE', `Sorry, we do not deliver to PIN code ${deliveryAddress.pinCode} yet.`);
+  }
+  // An invalid or expired code stops checkout, so nobody pays more than the total they saw.
+  const coupon = await loadCoupon(db, body.couponCode);
   const resolved = await resolveCart(items);
 
   const lines: Array<{ product: Product; quantity: number }> = [];
@@ -705,7 +760,7 @@ const handleCreateCheckoutOrder = asyncHandler<AuthedRequest>(async (req, res) =
     lines.push({ product, quantity: item.quantity });
   }
 
-  const pricing = calculateServerPricing(lines, body.couponCode);
+  const pricing = calculateServerPricing(lines, coupon);
   if (
     body.abortOnPriceChange === true &&
     body.clientExpectedSubtotal !== undefined &&
@@ -780,6 +835,7 @@ const handleCreateCheckoutOrder = asyncHandler<AuthedRequest>(async (req, res) =
       const candidate = snap.data() as Order;
       if (
         candidate.customerId !== user.uid ||
+        candidate.orderStatus === 'Cancelled' ||
         !REUSABLE_PAYMENT_STATES.has(candidate.paymentStatus) ||
         !candidate.razorpayOrderId ||
         toPaise(candidate.totalAmount) !== amountInPaise ||
@@ -908,6 +964,7 @@ const handleCreateCheckoutOrder = asyncHandler<AuthedRequest>(async (req, res) =
       deliveryAddress,
       items: orderItems,
       ...pricing,
+      ...(coupon && pricing.discount > 0 ? { couponCode: coupon.code } : {}),
       currency: CURRENCY,
       razorpayOrderId,
       razorpayKeyId: keyId,
@@ -1036,6 +1093,28 @@ app.post(
   })
 );
 
+/** Asks Razorpay whether an unpaid order has in fact been paid. Never throws. */
+async function reconcileWithGateway(db: Firestore, order: Order): Promise<Order> {
+  if (
+    !['PENDING', 'PROCESSING', 'FAILED'].includes(order.paymentStatus) ||
+    !order.razorpayOrderId ||
+    !getRazorpayStatus().apiKeysConfigured
+  ) {
+    return order;
+  }
+  try {
+    const { client } = getRazorpayClient();
+    const list = (await client.orders.fetchPayments(order.razorpayOrderId)) as unknown as {
+      items?: GatewayPayment[];
+    };
+    const candidate = (list.items || []).find((p) => p.status === 'captured' || p.status === 'authorized');
+    if (candidate) return (await settleWithGateway(db, order, candidate.id, 'status_reconciliation')).order;
+  } catch (err: any) {
+    console.warn('[payments] reconciliation skipped:', err?.message || err);
+  }
+  return order;
+}
+
 /**
  * Status + reconciliation: if the browser closed before /verify ran and the webhook has not
  * arrived yet, ask Razorpay directly whether the order has a captured payment.
@@ -1049,27 +1128,7 @@ app.get(
     let order = await loadOrder(String(req.params.orderId));
     assertOrderAccess(order, req.authUser);
 
-    if (
-      ['PENDING', 'PROCESSING', 'FAILED'].includes(order.paymentStatus) &&
-      order.razorpayOrderId &&
-      getRazorpayStatus().apiKeysConfigured
-    ) {
-      try {
-        const { client } = getRazorpayClient();
-        const list = (await client.orders.fetchPayments(order.razorpayOrderId)) as unknown as {
-          items?: GatewayPayment[];
-        };
-        const candidate = (list.items || []).find(
-          (p) => p.status === 'captured' || p.status === 'authorized'
-        );
-        if (candidate) {
-          const result = await settleWithGateway(db, order, candidate.id, 'status_reconciliation');
-          order = result.order;
-        }
-      } catch (err: any) {
-        console.warn('[payments] reconciliation skipped:', err?.message || err);
-      }
-    }
+    order = await reconcileWithGateway(db, order);
 
     res.json({
       order,
@@ -1101,6 +1160,50 @@ app.get(
       payment: await loadPaymentForOrder(order),
       refunds: await loadRefundsForOrder(order.orderId),
     });
+  })
+);
+
+/**
+ * Customer cancellation. Unpaid orders are simply cancelled; a paid order can be cancelled until
+ * packing starts, which refunds it in full and puts the stock back.
+ */
+app.post(
+  '/api/orders/:id/cancel',
+  rateLimit(10, 60_000),
+  requireAuth,
+  asyncHandler<AuthedRequest>(async (req, res) => {
+    const db = getDb();
+    let order = await loadOrder(String(req.params.id));
+    if (order.customerId !== req.authUser!.uid) throw new HttpError(404, 'ORDER_NOT_FOUND', 'Order not found.');
+    // The customer may have paid seconds ago in another tab.
+    order = await reconcileWithGateway(db, order);
+
+    if (['CAPTURED', 'PARTIALLY_REFUNDED'].includes(order.paymentStatus)) {
+      const payment = await loadPaymentForOrder(order);
+      if (!payment) throw new HttpError(409, 'CANNOT_CANCEL', 'Payment record not found. Please contact support.');
+      const result = await issueRefund(db, {
+        paymentId: payment.paymentId,
+        reason: 'Cancelled by customer',
+        onlyIfOrderStatus: ['Confirmed'],
+        cancelledBy: 'customer',
+      });
+      res.json({ order: result.order, refund: result.refund });
+      return;
+    }
+
+    const ref = db.collection('orders').doc(order.orderId);
+    const cancelled = await db.runTransaction(async (tx) => {
+      const current = (await tx.get(ref)).data() as Order;
+      if (current.orderStatus !== 'Pending Payment' || !['PENDING', 'FAILED'].includes(current.paymentStatus)) {
+        throw new HttpError(409, 'CANNOT_CANCEL', `This order is "${current.orderStatus}" and can no longer be cancelled.`);
+      }
+      const now = new Date().toISOString();
+      const next: Order = { ...current, orderStatus: 'Cancelled', cancelledBy: 'customer', cancelledAt: now, updatedAt: now };
+      tx.set(ref, next);
+      return next;
+    });
+    sendOrderEmail('cancelled', cancelled);
+    res.json({ order: cancelled });
   })
 );
 
@@ -1176,12 +1279,12 @@ app.patch(
       throw new HttpError(400, 'INVALID_INPUT', 'A valid orderStatus is required.');
     }
     const db = getDb();
-    const order = await db.runTransaction(async (tx) => {
+    const { order, changed } = await db.runTransaction(async (tx) => {
       const ref = db.collection('orders').doc(String(req.params.id));
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HttpError(404, 'ORDER_NOT_FOUND', 'Order not found.');
       const current = snap.data() as Order;
-      if (current.orderStatus === nextStatus) return current;
+      if (current.orderStatus === nextStatus) return { order: current, changed: false };
 
       const fulfilment: OrderStatus[] = ['Preparing', 'Out for Delivery', 'Delivered'];
       if (fulfilment.includes(nextStatus) && !['CAPTURED', 'PARTIALLY_REFUNDED'].includes(current.paymentStatus)) {
@@ -1196,7 +1299,61 @@ app.patch(
             (nextStatus === 'Refund Processing' || nextStatus === 'Refunded' ? ' Use Issue Refund instead.' : '')
         );
       }
-      const updated: Order = { ...current, orderStatus: nextStatus, updatedAt: new Date().toISOString() };
+      const now = new Date().toISOString();
+      const restock = nextStatus === 'Cancelled' ? await prepareRestock(db, tx, current, current.orderStatus) : null;
+      const updated: Order = {
+        ...current,
+        orderStatus: nextStatus,
+        updatedAt: now,
+        ...(restock ? { stockRestored: true } : {}),
+        ...(nextStatus === 'Cancelled' ? { cancelledBy: 'admin' as const, cancelledAt: now } : {}),
+      };
+      restock?.(now);
+      tx.set(ref, updated);
+      return { order: updated, changed: true };
+    });
+    if (changed) {
+      if (nextStatus === 'Out for Delivery') sendOrderEmail('out_for_delivery', order);
+      if (nextStatus === 'Delivered') sendOrderEmail('delivered', order);
+      if (nextStatus === 'Cancelled') sendOrderEmail('cancelled', order);
+    }
+    res.json({ order });
+  })
+);
+
+/** Orders whose delivery is finished or abandoned; their delivery details are a historical record. */
+const DELIVERY_LOCKED_STATUSES: OrderStatus[] = ['Delivered', 'Cancelled', 'Refund Processing', 'Refunded'];
+
+app.patch(
+  '/api/admin/orders/:id/delivery',
+  ...requireAdmin,
+  asyncHandler<AuthedRequest>(async (req, res) => {
+    const orderId = String(req.params.id);
+    if (!ID_PATTERN.test(orderId)) throw new HttpError(404, 'ORDER_NOT_FOUND', 'Order not found.');
+    // Same validation as checkout: name, email, 10-digit phone, address, city, state, 6-digit PIN.
+    const { customerDetails, deliveryAddress } = parseCheckoutContact(req.body);
+    const db = getDb();
+    const order = await db.runTransaction(async (tx) => {
+      const ref = db.collection('orders').doc(orderId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new HttpError(404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const current = snap.data() as Order;
+      if (DELIVERY_LOCKED_STATUSES.includes(current.orderStatus)) {
+        throw new HttpError(
+          400,
+          'DELIVERY_LOCKED',
+          `Delivery details cannot be changed once an order is "${current.orderStatus}".`
+        );
+      }
+      const now = new Date().toISOString();
+      const updated: Order = {
+        ...current,
+        customerDetails,
+        deliveryAddress,
+        deliveryUpdatedAt: now,
+        deliveryUpdatedBy: req.authUser!.email,
+        updatedAt: now,
+      };
       tx.set(ref, updated);
       return updated;
     });
@@ -1211,86 +1368,23 @@ app.post(
   asyncHandler(async (req, res) => {
     const paymentDocId = String(req.params.paymentId);
     if (!ID_PATTERN.test(paymentDocId)) throw new HttpError(404, 'NOT_FOUND', 'Payment record not found.');
-    const db = getDb();
-    const { client } = getRazorpayClient();
-    const reason = sanitizeText(req.body?.reason, 250) || 'Customer requested refund';
-    const paymentRef = db.collection('payments').doc(paymentDocId);
-
-    // Step 1: reserve the refund inside a transaction (prevents concurrent duplicate refunds).
-    const reservation = await db.runTransaction(async (tx) => {
-      const paySnap = await tx.get(paymentRef);
-      if (!paySnap.exists) throw new HttpError(404, 'NOT_FOUND', 'Payment record not found.');
-      const payment = paySnap.data() as PaymentRecord;
-      if (!payment.signatureVerified || !payment.razorpayPaymentId) {
-        throw new HttpError(400, 'NOT_REFUNDABLE', 'Only verified, captured payments can be refunded.');
-      }
-      if (payment.status !== 'CAPTURED' && payment.status !== 'PARTIALLY_REFUNDED') {
-        throw new HttpError(400, 'NOT_REFUNDABLE', `Payment is ${payment.status} and cannot be refunded.`);
-      }
-      const orderRef = db.collection('orders').doc(payment.localOrderId);
-      const orderSnap = await tx.get(orderRef);
-      if (!orderSnap.exists) throw new HttpError(404, 'ORDER_NOT_FOUND', 'Associated order not found.');
-      const previousOrderStatus = (orderSnap.data() as Order).orderStatus;
-
-      const already = Number(payment.refundedAmount || 0);
-      const remaining = payment.amount - already;
-      const requested = req.body?.amount !== undefined ? Math.round(Number(req.body.amount)) : remaining;
-      if (!Number.isFinite(requested) || requested <= 0 || requested > remaining) {
-        throw new HttpError(400, 'INVALID_INPUT', `Invalid refund amount. Maximum refundable balance is ₹${remaining}.`);
-      }
-      const refundId = newId('RFND');
-      const now = new Date().toISOString();
-      tx.update(paymentRef, { status: 'REFUND_PROCESSING' });
-      tx.update(orderRef, { paymentStatus: 'REFUND_PROCESSING', orderStatus: 'Refund Processing', updatedAt: now });
-      tx.create(db.collection('refunds').doc(refundId), {
-        refundId,
-        paymentId: payment.paymentId,
-        localOrderId: payment.localOrderId,
-        razorpayRefundId: 'pending',
-        amount: requested,
-        reason,
-        status: 'PENDING',
-        createdAt: now,
-      } satisfies RefundRecord);
-      return { payment, refundId, requested, previousStatus: payment.status, previousOrderStatus, orderRef };
+    const result = await issueRefund(getDb(), {
+      paymentId: paymentDocId,
+      reason: sanitizeText(req.body?.reason, 250) || 'Customer requested refund',
+      amount: req.body?.amount,
     });
+    res.status(201).json(result);
+  })
+);
 
-    // Step 2: call Razorpay outside the transaction, then record the outcome.
-    const { payment, refundId, requested, previousStatus, previousOrderStatus, orderRef } = reservation;
-    const refundRef = db.collection('refunds').doc(refundId);
-    let rzpRefund: { id: string; status: string };
-    try {
-      rzpRefund = (await client.payments.refund(payment.razorpayPaymentId, {
-        amount: toPaise(requested),
-        notes: { reason, localOrderId: payment.localOrderId },
-      })) as unknown as { id: string; status: string };
-    } catch (err: any) {
-      const message = err?.error?.description || err?.message || 'Razorpay refund failed.';
-      await refundRef.update({ status: 'FAILED', razorpayRefundId: 'failed' });
-      await paymentRef.update({ status: previousStatus });
-      await orderRef.update({
-        paymentStatus: previousStatus === 'PARTIALLY_REFUNDED' ? 'PARTIALLY_REFUNDED' : 'CAPTURED',
-        orderStatus: previousOrderStatus,
-        updatedAt: new Date().toISOString(),
-      });
-      throw new HttpError(502, 'REFUND_FAILED', message);
-    }
-
-    const processed = rzpRefund.status === 'processed';
-    const newTotal = Number(payment.refundedAmount || 0) + requested;
-    const fullyRefunded = newTotal >= payment.amount;
-    const nextPaymentStatus: PaymentRecord['status'] = fullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
-    const now = new Date().toISOString();
-    await refundRef.update({ razorpayRefundId: rzpRefund.id, status: processed ? 'PROCESSED' : 'PENDING' });
-    await paymentRef.update({ status: nextPaymentStatus, refundedAmount: FieldValue.increment(requested) });
-    await orderRef.update({
-      paymentStatus: fullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
-      orderStatus: fullyRefunded ? 'Refunded' : previousOrderStatus,
-      updatedAt: now,
-    });
-
-    const [refundSnap, paySnap, orderSnap] = await Promise.all([refundRef.get(), paymentRef.get(), orderRef.get()]);
-    res.status(201).json({ refund: refundSnap.data(), payment: paySnap.data(), order: orderSnap.data() });
+app.post(
+  '/api/admin/refunds/:id/sync',
+  rateLimit(30, 60_000),
+  ...requireAdmin,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    if (!ID_PATTERN.test(id)) throw new HttpError(404, 'NOT_FOUND', 'Refund not found.');
+    res.json(await syncRefund(getDb(), id));
   })
 );
 

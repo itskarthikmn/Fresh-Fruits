@@ -4,13 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { isLegacyImageUrl } from '../server/catalogue.ts';
+import { buildOrderEmail } from '../server/email.ts';
 import { assertGatewayPaymentMatchesOrder } from '../server/payments.ts';
 import { calculateServerPricing, toPaise } from '../server/pricing.ts';
 import { verifyPaymentSignature, verifyWebhookSignature } from '../server/razorpay.ts';
 import { HERO_BANNER_IMAGE, SEED_PRODUCTS } from '../src/data/seedProducts.ts';
-import type { Order } from '../src/types.ts';
+import { couponDiscount } from '../src/lib/coupons.ts';
+import type { Coupon, Order } from '../src/types.ts';
 
 const SECRET = 'unit_test_key_secret';
+const FRESH10: Coupon = { code: 'FRESH10', type: 'percent', value: 10, minSubtotal: 300, maxDiscount: 0, active: true, expiresAt: '' };
+const ORCHARD50: Coupon = { code: 'ORCHARD50', type: 'flat', value: 50, minSubtotal: 500, maxDiscount: 0, active: true, expiresAt: '' };
 
 test('payment signature: valid HMAC-SHA256(order|payment) is accepted', () => {
   const sig = crypto.createHmac('sha256', SECRET).update('order_ABC|pay_XYZ').digest('hex');
@@ -42,13 +46,40 @@ test('server pricing: free delivery, coupons and paise conversion', () => {
   assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 1 }]), {
     subtotal: 180, deliveryFee: 0, discount: 0, totalAmount: 180,
   });
-  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 2 }], 'fresh10'), {
+  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 2 }], FRESH10), {
     subtotal: 360, deliveryFee: 0, discount: 36, totalAmount: 324,
   });
-  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 3 }], 'ORCHARD50'), {
+  assert.deepEqual(calculateServerPricing([{ product: apple, quantity: 3 }], ORCHARD50), {
     subtotal: 540, deliveryFee: 0, discount: 50, totalAmount: 490,
   });
+  // Nothing purchasable -> ₹0, never the ₹1 Razorpay minimum.
+  assert.deepEqual(calculateServerPricing([]), {
+    subtotal: 0, deliveryFee: 0, discount: 0, totalAmount: 0,
+  });
+  assert.deepEqual(calculateServerPricing([], FRESH10), {
+    subtotal: 0, deliveryFee: 0, discount: 0, totalAmount: 0,
+  });
   assert.equal(toPaise(354), 35400);
+});
+
+test('coupon discount: minimum order, cap, and never more than the subtotal', () => {
+  assert.equal(couponDiscount(FRESH10, 299), 0);
+  assert.equal(couponDiscount(FRESH10, 300), 30);
+  assert.equal(couponDiscount({ ...FRESH10, maxDiscount: 40 }, 1000), 40);
+  assert.equal(couponDiscount({ ...ORCHARD50, minSubtotal: 0 }, 20), 20);
+  assert.equal(couponDiscount(null, 1000), 0);
+});
+
+test('order email: customer input is escaped in HTML', () => {
+  const order = {
+    orderId: 'ORD-1', items: [], discount: 0, totalAmount: 100, paymentStatus: 'CAPTURED',
+    customerDetails: { fullName: '<img src=x onerror=alert(1)>', email: 'a@example.com', phone: '' },
+    deliveryAddress: { address: '<b>1</b>', city: 'C', state: 'S', pinCode: '560001' },
+  } as unknown as Order;
+  const mail = buildOrderEmail('confirmed', order);
+  assert.equal(mail.to, 'a@example.com');
+  assert.ok(!mail.html.includes('<img'));
+  assert.ok(!mail.html.includes('<b>1</b>'));
 });
 
 test('gateway payment must match order id, currency and exact amount', () => {

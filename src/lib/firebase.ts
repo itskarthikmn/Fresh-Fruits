@@ -1,83 +1,29 @@
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  connectAuthEmulator,
   createUserWithEmailAndPassword,
   getAuth,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+// The browser uses Firebase only for sign-in. All data (catalogue, cart, profile, orders,
+// payments) goes through the backend API in server/app.ts, which talks to Firestore.
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, '(default)');
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
-export enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
+// Local development only (`npm run dev:local`): sign in against the Firebase Auth emulator so no
+// real accounts are touched. Never set in production builds.
+const authEmulatorHost = import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST;
+if (authEmulatorHost) {
+  connectAuthEmulator(auth, `http://${authEmulatorHost}`, { disableWarnings: true });
 }
-
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
-
-export function handleFirestoreError(
-  error: unknown,
-  operationType: OperationType,
-  path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
-
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-testConnection();
 
 export async function getAuthHeaders(): Promise<Record<string, string>> {
   const user = auth.currentUser;
@@ -115,7 +61,7 @@ export async function safeFetchJson<T = any>(
     res = await fetch(url, init);
   } catch (networkErr: any) {
     const err: any = new Error(
-      'Unable to reach the FreshBasket backend server. Please verify your internet connection or try again in a moment.'
+      'Unable to reach the FreshFruits backend server. Please verify your internet connection or try again in a moment.'
     );
     err.status = 503;
     err.code = 'BACKEND_UNAVAILABLE';
@@ -163,6 +109,7 @@ export async function safeFetchJson<T = any>(
 
 export {
   createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,

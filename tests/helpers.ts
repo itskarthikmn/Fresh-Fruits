@@ -38,6 +38,7 @@ export async function startServer(app: Express) {
   }
 
   return {
+    base,
     request,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
